@@ -1,822 +1,823 @@
-# Porting di NVMM su FreeBSD 15.1 (amd64, Intel VMX e AMD SVM)
+# Porting NVMM to FreeBSD 15.1 (amd64, Intel VMX and AMD SVM)
 
-Stato: **analisi, fase 1**. Nessuna logica di virtualizzazione scritta.
+Status: **analysis, phase 1**. No virtualization logic written yet.
 
-Sorgenti consultati (clonati in `refs/`, ignorata da git):
+Sources consulted (cloned into `refs/`, ignored by git):
 
-| Albero | Ref | Commit |
+| Tree | Ref | Commit |
 |---|---|---|
 | NetBSD `sys/dev/nvmm`, `lib/libnvmm` | trunk | `6af31c31` (2026-11-23) |
 | DragonFly `sys/dev/virtual/nvmm`, `lib/libnvmm` | master | `9f0e625c` (2026-11-23) |
-| FreeBSD (solo API) | `releng/15.1` (15.1-RELEASE-p7) | `bb03631f` |
+| FreeBSD (API only) | `releng/15.1` (15.1-RELEASE-p7) | `bb03631f` |
 | QEMU `target/i386/nvmm`, `meson.build` | master | `2bfbe39d` |
 
 ---
 
-## 1. Struttura del codice NVMM
+## 1. Structure of the NVMM code
 
-NVMM è diviso in tre strati: un **frontend MI** (machine independent) che
-gestisce macchine, vCPU, memoria e ioctl; un **backend MD** x86 (VMX per
-Intel, SVM per AMD) che sa solo eseguire una vCPU e tradurre le uscite; una
-**libreria userland** (libnvmm) che fa da ABI stabile e contiene
-l'emulatore di istruzioni per I/O e MMIO. Il kernel non emula dispositivi:
-li emula QEMU.
+NVMM is split into three layers: an **MI frontend** (machine independent)
+that manages machines, vCPUs, memory and ioctls; an x86 **MD backend**
+(VMX for Intel, SVM for AMD) that only knows how to run a vCPU and
+translate its exits; and a **userland library** (libnvmm) that provides the
+stable ABI and contains the instruction emulator for I/O and MMIO. The
+kernel does not emulate devices: QEMU does.
 
-### 1.1 Frontend MI (kernel)
+### 1.1 MI frontend (kernel)
 
-| File (DragonFly) | Righe | Ruolo |
+| File (DragonFly) | Lines | Role |
 |---|---:|---|
-| `nvmm.h` | 101 | ABI pubblica: `nvmm_machid_t`, `nvmm_cpuid_t`, `struct nvmm_capability`, `struct nvmm_comm_page`, `NVMM_KERN_VERSION`. Incluso anche da userland. |
-| `nvmm_ioctl.h` | 157 | Strutture e numeri degli ioctl (`_IOR/_IOW/_IOWR('N', n, …)`): capability, machine create/destroy/configure, vcpu create/destroy/configure/setstate/getstate/inject/run, hva/gpa map/unmap, ctl. |
-| `nvmm_internal.h` | 147 | Strutture kernel: `nvmm_owner` (chi ha aperto il device), `nvmm_cpu`, `nvmm_machine` (vmspace guest, hmapping, vCPU), e soprattutto `struct nvmm_impl`: la tabella di funzioni che ogni backend implementa. Limiti: 128 macchine, 128 vCPU, 32 hmapping. |
-| `nvmm.c` | 1022 | Il frontend vero: tabella statica delle macchine con un rwlock ciascuna, mutex per vCPU, dispatch degli ioctl, controlli di proprietà (owner/pid), gestione memoria (hva_map crea un oggetto VM e lo mappa nel processo, gpa_map mappa lo stesso oggetto nello spazio guest), ciclo `nvmm_do_vcpu_run` (chiama il backend, risolve i fault di memoria guest, torna in userland se c'è un segnale o un reschedule), `nvmm_ident/init/fini`, `nvmm_ctl` per nvmmctl(8). Nessuna chiamata diretta al kernel ospite: passa tutto da `os_*`. |
-| `nvmm_os.h` | 403 | Strato di astrazione del sistema operativo: tipi (`os_vmspace_t`, `os_vmobj_t`, `os_rwl_t`, `os_mtx_t`, `os_cpu_t`, `os_cpuset_t`), macro per lock, malloc, atomics, CPU corrente, cpuset, preemption, IPI, copyin/out, e i prototipi delle funzioni `os_*` da implementare in un file per sistema. |
-| `nvmm_dragonfly.c` | 437 | Implementazione `os_*` per DragonFly (vmspace, vm_object, mappature, pagine fisiche, memoria contigua) + glue del device (`make_dev`, cdevpriv, ioctl) + `DECLARE_MODULE`. **È il file che per FreeBSD diventa `nvmm_freebsd.c`.** |
-| `nvmm_netbsd.c` | 474 | Lo stesso per NetBSD (tenuto nell'albero DragonFly per restare allineati). |
+| `nvmm.h` | 101 | Public ABI: `nvmm_machid_t`, `nvmm_cpuid_t`, `struct nvmm_capability`, `struct nvmm_comm_page`, `NVMM_KERN_VERSION`. Also included from userland. |
+| `nvmm_ioctl.h` | 157 | Ioctl structures and numbers (`_IOR/_IOW/_IOWR('N', n, …)`): capability, machine create/destroy/configure, vcpu create/destroy/configure/setstate/getstate/inject/run, hva/gpa map/unmap, ctl. |
+| `nvmm_internal.h` | 147 | Kernel structures: `nvmm_owner` (who opened the device), `nvmm_cpu`, `nvmm_machine` (guest vmspace, hmapping, vCPUs), and above all `struct nvmm_impl`: the function table each backend implements. Limits: 128 machines, 128 vCPUs, 32 hmappings. |
+| `nvmm.c` | 1022 | The actual frontend: static table of machines with one rwlock each, per-vCPU mutexes, ioctl dispatch, ownership checks (owner/pid), memory management (hva_map creates a VM object and maps it into the process, gpa_map maps the same object into the guest space), the `nvmm_do_vcpu_run` loop (calls the backend, resolves guest memory faults, returns to userland on a signal or reschedule), `nvmm_ident/init/fini`, `nvmm_ctl` for nvmmctl(8). No direct calls to the host kernel: everything goes through `os_*`. |
+| `nvmm_os.h` | 403 | Operating-system abstraction layer: types (`os_vmspace_t`, `os_vmobj_t`, `os_rwl_t`, `os_mtx_t`, `os_cpu_t`, `os_cpuset_t`), macros for locks, malloc, atomics, current CPU, cpuset, preemption, IPIs, copyin/out, and the prototypes of the `os_*` functions to implement in one file per system. |
+| `nvmm_dragonfly.c` | 437 | `os_*` implementation for DragonFly (vmspace, vm_object, mappings, physical pages, contiguous memory) + device glue (`make_dev`, cdevpriv, ioctl) + `DECLARE_MODULE`. **This is the file that becomes `nvmm_freebsd.c` for FreeBSD.** |
+| `nvmm_netbsd.c` | 474 | The same for NetBSD (kept in the DragonFly tree to stay aligned). |
 
-### 1.2 Backend MD x86
+### 1.2 x86 MD backend
 
-| File | Righe | Ruolo |
+| File | Lines | Role |
 |---|---:|---|
-| `x86/nvmm_x86.h` | 682 | ABI x86 pubblica: stato della vCPU (segmenti, GPR, CR, DR, MSR, stato interrupt, FPU x87/SSE), motivi di uscita (`NVMM_VCPU_EXIT_*`: memoria, I/O, MSR, HLT, CPUID, …), eventi da iniettare, configurazioni (CPUID, TPR), `nvmm_cap_md`. |
-| `x86/nvmm_x86_internal.h` | 527 | Solo DragonFly: costanti CPUID/MSR/CR e primitive CPU per sistema (`x86_get_cr*`, debug register, FPU save/restore, `xgetbv/xsetbv`). In NetBSD queste cose vengono da `<x86/…>`. |
-| `x86/nvmm_x86.c` | 507 | Codice comune VMX/SVM: maschere CPUID esposte al guest, validazione PAT, dimensione XSAVE, sanitizzazione dello stato. |
-| `x86/nvmm_x86_vmx.c` | 3753 | Backend Intel. `vmx_ident` (legge `IA32_VMX_*`: controlli pin/proc/entry/exit, EPT 4 livelli, INVEPT, INVVPID, unrestricted guest), `vmx_init` (VMXON su ogni CPU tramite IPI `vmx_change_cpu`), allocazione VPID ("ASID"), creazione VMCS e MSR bitmap/I/O bitmap per vCPU, gestori di uscita (CPUID, HLT, I/O, RDMSR/WRMSR, CR, XSETBV, EPT violation → uscita memoria), iniezione eventi, get/set stato via comm page, generazioni TLB (guest con INVVPID, host con INVEPT), ciclo `vmx_vcpu_run`, mitigazione L1TF (L1D flush nella MSR list d'ingresso). |
-| `x86/nvmm_x86_vmxfunc.S` | 205 | `vmx_vmxon/vmxoff`, `vmx_vmlaunch/vmresume` con salvataggio/ripristino GPR host e guest, LDT host. Non dipende da offset di strutture del kernel (DragonFly genera comunque `assym.h`, a noi non serve). |
-| `x86/nvmm_x86_svm.c`, `x86/nvmm_x86_svmfunc.S` | 2993 + 179 | Backend AMD. Fuori scope fino all'ultima fase. |
+| `x86/nvmm_x86.h` | 682 | Public x86 ABI: vCPU state (segments, GPRs, CR, DR, MSR, interrupt state, x87/SSE FPU), exit reasons (`NVMM_VCPU_EXIT_*`: memory, I/O, MSR, HLT, CPUID, …), events to inject, configurations (CPUID, TPR), `nvmm_cap_md`. |
+| `x86/nvmm_x86_internal.h` | 527 | DragonFly only: CPUID/MSR/CR constants and per-system CPU primitives (`x86_get_cr*`, debug registers, FPU save/restore, `xgetbv/xsetbv`). In NetBSD these come from `<x86/…>`. |
+| `x86/nvmm_x86.c` | 507 | Code shared by VMX/SVM: CPUID masks exposed to the guest, PAT validation, XSAVE size, state sanitization. |
+| `x86/nvmm_x86_vmx.c` | 3753 | Intel backend. `vmx_ident` (reads `IA32_VMX_*`: pin/proc/entry/exit controls, 4-level EPT, INVEPT, INVVPID, unrestricted guest), `vmx_init` (VMXON on every CPU via the `vmx_change_cpu` IPI), VPID ("ASID") allocation, per-vCPU VMCS and MSR bitmap/I/O bitmap creation, exit handlers (CPUID, HLT, I/O, RDMSR/WRMSR, CR, XSETBV, EPT violation → memory exit), event injection, get/set state via comm page, TLB generations (guest with INVVPID, host with INVEPT), the `vmx_vcpu_run` loop, L1TF mitigation (L1D flush in the entry MSR list). |
+| `x86/nvmm_x86_vmxfunc.S` | 205 | `vmx_vmxon/vmxoff`, `vmx_vmlaunch/vmresume` with save/restore of host and guest GPRs, host LDT. Does not depend on kernel structure offsets (DragonFly generates `assym.h` anyway; we don't need it). |
+| `x86/nvmm_x86_svm.c`, `x86/nvmm_x86_svmfunc.S` | 2993 + 179 | AMD backend. Out of scope until the last phase. |
 
 ### 1.3 libnvmm (userland)
 
-| File | Righe (DF) | Ruolo |
+| File | Lines (DF) | Role |
 |---|---:|---|
-| `nvmm.h` | 129 | API pubblica: `struct nvmm_machine`, `nvmm_vcpu`, `nvmm_io`, `nvmm_mem`, callback di assist, `NVMM_USER_VERSION`. È l'header che usa QEMU. |
-| `libnvmm.c` | 576 | Apertura di `/dev/nvmm` (con `O_CLOEXEC`), wrapper degli ioctl, lista delle aree hva↔gpa per tradurre indirizzi, gestione della comm page (stato vCPU senza copie), `nvmm_vcpu_run`. |
-| `libnvmm_x86.c` | 3819 | Assist per I/O e MMIO: decoder ed emulatore di istruzioni x86 (MOV, MOVS, STOS, INS/OUTS, aritmetiche su memoria…), page walk GVA→GPA, controlli di segmento. Il pezzo più grande ma puro userland. |
-| `libnvmm.3` | 801 | Manuale. |
+| `nvmm.h` | 129 | Public API: `struct nvmm_machine`, `nvmm_vcpu`, `nvmm_io`, `nvmm_mem`, assist callbacks, `NVMM_USER_VERSION`. This is the header QEMU uses. |
+| `libnvmm.c` | 576 | Opening `/dev/nvmm` (with `O_CLOEXEC`), ioctl wrappers, list of hva↔gpa areas for address translation, comm page management (vCPU state without copies), `nvmm_vcpu_run`. |
+| `libnvmm_x86.c` | 3819 | I/O and MMIO assists: x86 instruction decoder and emulator (MOV, MOVS, STOS, INS/OUTS, arithmetic on memory…), GVA→GPA page walk, segment checks. The biggest piece, but pure userland. |
+| `libnvmm.3` | 801 | Manual. |
 
 ---
 
-## 2. NetBSD vs DragonFly: cosa ha astratto DragonFly e come
+## 2. NetBSD vs DragonFly: what DragonFly abstracted and how
 
-Le due versioni sono lo stesso codice di Maxime Villard, ma divise in due
-linee che oggi si scambiano patch (a febbraio 2026 NetBSD ha sincronizzato i
-bit CPUID "con DragonFly"; a novembre 2026 DragonFly ha fatto un giro di
-"Improve OS independence"). Le differenze che contano:
+The two versions are the same code by Maxime Villard, but split into two
+lines that now exchange patches (in February 2026 NetBSD synchronized the
+CPUID bits "with DragonFly"; in November 2026 DragonFly did a round of
+"Improve OS independence"). The differences that matter:
 
-1. **Strato di sistema.** NetBSD chiama direttamente UVM, `kmem`, `xcall`,
-   le funzioni FPU x86 e autoconf. DragonFly ha messo tutto dietro
-   `nvmm_os.h` + `nvmm_<os>.c` (memoria e mappature `os_vmspace_*`,
-   `os_vmobj_*`, `os_pagemem_*`, `os_pa_*`, `os_contigpa_*`; lock; cpuset;
-   IPI; preemption; `os_return_needed`) e `x86/nvmm_x86_internal.h` per le
-   primitive CPU. Il frontend e i backend contengono pochissimi `#ifdef`
-   (in `vmx_vcpu_run`, `vmx_machine_create`, `vmx_ident`). Aggiungere un
-   terzo sistema significa aggiungere un ramo `__FreeBSD__` e un file.
-2. **Comm page (la pagina condivisa con lo stato della vCPU).** NetBSD:
-   l'utente fa `mmap()` su `/dev/nvmm` all'offset `NVMM_COMM_OFF(machid,
-   cpuid)` (serve un `fo_mmap` per file). DragonFly: è il kernel che mappa
-   l'oggetto sia nel kernel sia nello spazio del processo durante
-   `vcpu_create` e restituisce l'indirizzo in `args->comm`; nessun mmap sul
-   device.
-3. **ABI incompatibili tra loro.** NetBSD: kernel v2, libnvmm v2, con
-   `comm->stop` e `nvmm_vcpu_stop()` (uscita senza race da `vcpu_run`,
-   usata da QEMU se `NVMM_USER_VERSION >= 2`), più
-   `NVMM_CAP_ARCH_VCPU_CONF_XCR0_MASK` e lo stato XSAVE esteso (luglio
-   2026). DragonFly: kernel v3 (`comm_size` in `nvmm_capability`),
-   libnvmm v1, niente `stop`. Una libnvmm di un sistema non parla con il
-   kernel dell'altro.
+1. **System layer.** NetBSD calls UVM, `kmem`, `xcall`, the x86 FPU
+   functions and autoconf directly. DragonFly put everything behind
+   `nvmm_os.h` + `nvmm_<os>.c` (memory and mappings `os_vmspace_*`,
+   `os_vmobj_*`, `os_pagemem_*`, `os_pa_*`, `os_contigpa_*`; locks; cpuset;
+   IPIs; preemption; `os_return_needed`) and `x86/nvmm_x86_internal.h` for
+   CPU primitives. The frontend and backends contain very few `#ifdef`s
+   (in `vmx_vcpu_run`, `vmx_machine_create`, `vmx_ident`). Adding a third
+   system means adding a `__FreeBSD__` branch and one file.
+2. **Comm page (the page shared with the vCPU state).** NetBSD: the user
+   does `mmap()` on `/dev/nvmm` at offset `NVMM_COMM_OFF(machid, cpuid)`
+   (requires a per-file `fo_mmap`). DragonFly: the kernel maps the object
+   both into the kernel and into the process space during `vcpu_create` and
+   returns the address in `args->comm`; no mmap on the device.
+3. **Mutually incompatible ABIs.** NetBSD: kernel v2, libnvmm v2, with
+   `comm->stop` and `nvmm_vcpu_stop()` (race-free exit from `vcpu_run`,
+   used by QEMU if `NVMM_USER_VERSION >= 2`), plus
+   `NVMM_CAP_ARCH_VCPU_CONF_XCR0_MASK` and extended XSAVE state (July
+   2026). DragonFly: kernel v3 (`comm_size` in `nvmm_capability`), libnvmm
+   v1, no `stop`. A libnvmm from one system does not talk to the kernel of
+   the other.
 4. **FPU.** NetBSD: `fpu_kern_enter()` + `fpu_area_save/restore`.
-   DragonFly: `kernel_fpu_begin()` + `fpusave/fpurstor` + gestione di
-   `CR0.TS` a mano. DragonFly ha anche reso autonome le strutture FPU
-   dell'ABI (non includono più `<x86/cpu_extended_state.h>`).
-5. **pmap EPT e TLB host.** Entrambi i sistemi hanno **modificato il
-   proprio pmap** per NVMM: `pmap_ept_transform()` trasforma il pmap di un
-   vmspace in un pmap EPT. NetBSD aggiunge una callback `pm_tlb_flush` che
-   incrementa una generazione e manda un finto TLB shootdown a tutte le CPU;
-   DragonFly usa `pm_invgen`, `pmap_add_cpu()` e un flag per-CPU
-   (`RQF_HVM_MASK`, `hvm_break_wanted()`) aggiunto al kernel apposta.
-   **FreeBSD non ha bisogno di modifiche al kernel**: il pmap ha già il tipo
-   `PT_EPT` per bhyve (vedi §3).
-6. **Commit degli eventi.** DragonFly sposta `vmx_vcpu_event_commit()` dopo
-   il `cli` e, se ci sono eventi host pendenti, esce con `ERESTART` per non
-   perdere l'evento iniettato. NetBSD lo fa prima.
+   DragonFly: `kernel_fpu_begin()` + `fpusave/fpurstor` + manual `CR0.TS`
+   handling. DragonFly also made the ABI's FPU structures self-contained
+   (they no longer include `<x86/cpu_extended_state.h>`).
+5. **EPT pmap and host TLB.** Both systems **modified their own pmap** for
+   NVMM: `pmap_ept_transform()` turns the pmap of a vmspace into an EPT
+   pmap. NetBSD adds a `pm_tlb_flush` callback that increments a generation
+   and sends a fake TLB shootdown to all CPUs; DragonFly uses `pm_invgen`,
+   `pmap_add_cpu()` and a per-CPU flag (`RQF_HVM_MASK`,
+   `hvm_break_wanted()`) added to the kernel for this purpose.
+   **FreeBSD needs no kernel changes**: the pmap already has the `PT_EPT`
+   type for bhyve (see §3).
+6. **Event commit.** DragonFly moves `vmx_vcpu_event_commit()` after the
+   `cli` and, if there are pending host events, exits with `ERESTART` so as
+   not to lose the injected event. NetBSD does it before.
 7. **Preemption.** NetBSD: `kpreempt_disable()` + `curlwp_bind()`.
-   DragonFly: `crit_enter()`, niente bind (i thread kernel non migrano).
-8. **Suspend/resume.** Solo NetBSD (2022, pmf). DragonFly non lo gestisce.
-9. **Device.** NetBSD: pseudo-device autoconf + `fd_clone` con fileops
-   proprie. DragonFly: `make_dev` + `devfs_set_cdevpriv`; richiede
-   `O_CLOEXEC` all'apertura; `O_WRONLY` = nvmmctl.
-10. **Limiti.** RAM guest massima 128 GiB in NetBSD, 127 TiB in DragonFly.
-11. **Correzioni recenti non ancora incrociate.** NetBSD 2026: race sul bit
-    `stop`, leak nella distruzione della macchina, lettura di
-    `VMCS_EXIT_REASON` dopo un `vmlaunch` fallito, #CP, XSAVE esteso.
-    DragonFly novembre 2026: CR0.NE in VMX, filtraggio e reiniezione degli
-    eventi, `xcr0_valid/cr4_valid/efer_valid` dinamici, CPUID, XSETBV. Vanno
-    verificate una per una sulla base scelta.
+   DragonFly: `crit_enter()`, no bind (kernel threads don't migrate).
+8. **Suspend/resume.** NetBSD only (2022, pmf). DragonFly doesn't handle it.
+9. **Device.** NetBSD: autoconf pseudo-device + `fd_clone` with its own
+   fileops. DragonFly: `make_dev` + `devfs_set_cdevpriv`; requires
+   `O_CLOEXEC` on open; `O_WRONLY` = nvmmctl.
+10. **Limits.** Maximum guest RAM 128 GiB in NetBSD, 127 TiB in DragonFly.
+11. **Recent fixes not yet cross-checked.** NetBSD 2026: race on the `stop`
+    bit, leak in machine destruction, reading `VMCS_EXIT_REASON` after a
+    failed `vmlaunch`, #CP, extended XSAVE. DragonFly November 2026: CR0.NE
+    in VMX, event filtering and re-injection, dynamic
+    `xcr0_valid/cr4_valid/efer_valid`, CPUID, XSETBV. They must be verified
+    one by one against the chosen base.
 
-### Scelta della base: codice NetBSD + strato di astrazione DragonFly
+### Choice of base: NetBSD code + DragonFly abstraction layer
 
-Con l'ABI NetBSD (decisione **D1**, §6) la base è il codice **NetBSD**:
-è lui che implementa quell'ABI (kernel v2, `comm->stop`,
-`NVMM_VCPU_CONF_XCR0_MASK`, XSAVE esteso, suspend, correzioni 2026). Da
-DragonFly prendiamo il **metodo**, non il frontend:
+With the NetBSD ABI (decision **D1**, §6) the base is the **NetBSD** code:
+it is the one that implements that ABI (kernel v2, `comm->stop`,
+`NVMM_VCPU_CONF_XCR0_MASK`, extended XSAVE, suspend, 2026 fixes). From
+DragonFly we take the **method**, not the frontend:
 
-- `nvmm_os.h` di DragonFly con un ramo `__FreeBSD__` in più (i rami
-  NetBSD e DragonFly restano, così i diff con gli originali sono leggibili);
-- `nvmm.c` di NetBSD con le chiamate UVM/kmem/rwlock dirette sostituite
-  dalle `os_*`, come ha fatto DragonFly; la glue di sistema (autoconf,
-  fileops, pmf) esce da `nvmm.c` e va in `nvmm_freebsd.c`;
-- le strutture FPU autonome di DragonFly (`struct nvmm_x64_state_fpu`) al
-  posto di `struct fxsave` di `<x86/cpu_extended_state.h>`, che FreeBSD
-  non ha: stessi nomi di campo e stesso layout (512 byte), quindi l'ABI
-  verso QEMU resta quella NetBSD;
-- `__BIT`/`__BITS` definiti per FreeBSD dove servono (anche negli header
-  visti da userland).
+- DragonFly's `nvmm_os.h` with an additional `__FreeBSD__` branch (the
+  NetBSD and DragonFly branches stay, so diffs against the originals remain
+  readable);
+- NetBSD's `nvmm.c` with the direct UVM/kmem/rwlock calls replaced by
+  `os_*`, as DragonFly did; the system glue (autoconf, fileops, pmf) leaves
+  `nvmm.c` and goes into `nvmm_freebsd.c`;
+- DragonFly's self-contained FPU structures (`struct nvmm_x64_state_fpu`)
+  in place of `struct fxsave` from `<x86/cpu_extended_state.h>`, which
+  FreeBSD does not have: same field names and same layout (512 bytes), so
+  the ABI towards QEMU stays the NetBSD one;
+- `__BIT`/`__BITS` defined for FreeBSD where needed (also in headers seen
+  by userland).
 
-La comm page segue l'ABI NetBSD: l'utente fa `mmap()` su `/dev/nvmm`
-all'offset `NVMM_COMM_OFF(machid, cpuid)`. Su FreeBSD questo è
-`d_mmap_single` nella `cdevsw`, che restituisce l'oggetto VM della comm
-page della macchina con l'offset giusto (lo stesso meccanismo del
-`devmem` di bhyve).
+The comm page follows the NetBSD ABI: the user does `mmap()` on `/dev/nvmm`
+at offset `NVMM_COMM_OFF(machid, cpuid)`. On FreeBSD this is
+`d_mmap_single` in the `cdevsw`, which returns the VM object of the
+machine's comm page at the right offset (the same mechanism as bhyve's
+`devmem`).
 
 ---
 
-## 3. Mappatura delle API kernel
+## 3. Kernel API mapping
 
-Legenda: NB = NetBSD, DF = DragonFly, FB = FreeBSD 15.1. I nomi FreeBSD
-sono quelli verificati in `refs/freebsd/sys` e, dove c'è un precedente, in
+Legend: NB = NetBSD, DF = DragonFly, FB = FreeBSD 15.1. FreeBSD names are
+those verified in `refs/freebsd/sys` and, where there is a precedent, in
 bhyve (`sys/amd64/vmm`, `sys/dev/vmm`).
 
-### 3.1 Memoria guest
+### 3.1 Guest memory
 
-| Funzione NVMM | NB | DF | FB 15.1 |
+| NVMM function | NB | DF | FB 15.1 |
 |---|---|---|---|
-| spazio di indirizzi guest | `uvmspace_alloc` + `pmap_ept_transform` (pmap patchato) | `vmspace_alloc` + `pmap_ept_transform(pmap, PMAP_EMULATE_AD_BITS?)` (pmap patchato) | `vmspace_alloc(min, max, pinit)` con `pinit` = `pmap_pinit_type(pmap, PT_EPT, flags)`, esattamente come `ept_vmspace_alloc()` di bhyve; `vmspace_free()` |
-| flag del pmap EPT | `pmap_ept_has_ad` globale | flag in `pmap_ept_transform` | `pm_flags`: `PMAP_PDE_SUPERPAGE`, `PMAP_EMULATE_AD_BITS` (Ivy Bridge non ha i bit A/D nell'EPT, Haswell sì), `PMAP_SUPPORTS_EXEC_ONLY`, e il vettore IPI in `PMAP_NESTED_IPIMASK` |
-| oggetto di memoria (hva/gpa) | `uao_create` | `default_pager_alloc` | `vm_object_allocate(OBJT_SWAP, atop(size))` (o `OBJT_PHYS` se cablata, vedi **D2**); `vm_object_reference` / `vm_object_deallocate` |
-| mappare l'oggetto nel processo (hva) e nel guest (gpa) | `uvm_map` | `vm_map_insert` + `vm_map_inherit` + `vm_map_kernel_wiring` | `vm_map_fixed()` / `vm_map_find()` con `MAP_INHERIT_SHARE` o `vm_map_inherit()`; `vm_map_wire()` se cablata; `vm_map_remove()` |
-| fault su EPT violation | `uvm_fault` | `vm_fault(map, va, prot, flags)` | `pmap_emulate_accessed_dirty()` poi `vm_fault(map, gpa, ftype, VM_FAULT_NORMAL, NULL)` (come `vm_handle_paging` di bhyve) |
-| invalidazione TLB host dopo modifiche al pmap guest | callback `pm_tlb_flush` → generazione per macchina + kick a tutte le CPU | `pm_invgen` + `pmap_add_cpu` + `RQF_HVM_MASK` | **Nessuna callback**: il pmap FreeBSD incrementa `pm_eptgen`, manda l'IPI `PMAP_NESTED_IPIMASK` alle CPU in `pm_active` e aspetta con SMR (`pm_eptsmr`). Il backend deve fare quello che fa `vmx_run` di bhyve: `CPU_SET_ATOMIC(cpu, &pm_active)`, `smr_enter(pm_eptsmr)`, confronto con la generazione vista per CPU, `INVEPT` se diversa, `smr_exit` dopo il VM exit. Sostituisce `mach_htlb_gen`/`htlb_want_flush` di NVMM. |
-| pagine kernel allineate (VMCS, bitmap) | `uvm_km_alloc` | `kmem_alloc(kernel_map)` | `kmem_malloc(size, M_WAITOK \| M_ZERO)` / `kmem_free(ptr, size)` |
-| una pagina fisica azzerata | `uvm_pagealloc` | `vm_page_alloczwq` | `vm_page_alloc_noobj(VM_ALLOC_WIRED \| VM_ALLOC_ZERO \| VM_ALLOC_WAITOK)` + `VM_PAGE_TO_PHYS`; libera con `vm_page_unwire_noq` + `vm_page_free` |
-| memoria fisicamente contigua | `uvm_pglistalloc` | `contigmalloc` / `contigfree` | `kmem_alloc_contig(size, M_WAITOK \| M_ZERO, 0, ~0, PAGE_SIZE, 0, VM_MEMATTR_WRITE_BACK)` / `kmem_free`; indirizzo fisico con `vtophys()` |
-| indirizzo fisico della PML4 guest | `pm_pdirpa[0]` | `vtophys(pm_pml4)` | `vtophys(pmap->pm_pmltop)` (radice EPT; bhyve la passa a `eptp()`) |
+| guest address space | `uvmspace_alloc` + `pmap_ept_transform` (patched pmap) | `vmspace_alloc` + `pmap_ept_transform(pmap, PMAP_EMULATE_AD_BITS?)` (patched pmap) | `vmspace_alloc(min, max, pinit)` with `pinit` = `pmap_pinit_type(pmap, PT_EPT, flags)`, exactly like bhyve's `ept_vmspace_alloc()`; `vmspace_free()` |
+| EPT pmap flags | global `pmap_ept_has_ad` | flag in `pmap_ept_transform` | `pm_flags`: `PMAP_PDE_SUPERPAGE`, `PMAP_EMULATE_AD_BITS` (Ivy Bridge has no A/D bits in EPT, Haswell does), `PMAP_SUPPORTS_EXEC_ONLY`, and the IPI vector in `PMAP_NESTED_IPIMASK` |
+| memory object (hva/gpa) | `uao_create` | `default_pager_alloc` | `vm_object_allocate(OBJT_SWAP, atop(size))` (or `OBJT_PHYS` if wired, see **D2**); `vm_object_reference` / `vm_object_deallocate` |
+| map the object into the process (hva) and into the guest (gpa) | `uvm_map` | `vm_map_insert` + `vm_map_inherit` + `vm_map_kernel_wiring` | `vm_map_fixed()` / `vm_map_find()` with `MAP_INHERIT_SHARE` or `vm_map_inherit()`; `vm_map_wire()` if wired; `vm_map_remove()` |
+| fault on EPT violation | `uvm_fault` | `vm_fault(map, va, prot, flags)` | `pmap_emulate_accessed_dirty()` then `vm_fault(map, gpa, ftype, VM_FAULT_NORMAL, NULL)` (like bhyve's `vm_handle_paging`) |
+| host TLB invalidation after guest pmap changes | `pm_tlb_flush` callback → per-machine generation + kick to all CPUs | `pm_invgen` + `pmap_add_cpu` + `RQF_HVM_MASK` | **No callback**: the FreeBSD pmap increments `pm_eptgen`, sends the `PMAP_NESTED_IPIMASK` IPI to the CPUs in `pm_active` and waits with SMR (`pm_eptsmr`). The backend must do what bhyve's `vmx_run` does: `CPU_SET_ATOMIC(cpu, &pm_active)`, `smr_enter(pm_eptsmr)`, compare with the per-CPU generation seen, `INVEPT` if different, `smr_exit` after the VM exit. Replaces NVMM's `mach_htlb_gen`/`htlb_want_flush`. |
+| aligned kernel pages (VMCS, bitmaps) | `uvm_km_alloc` | `kmem_alloc(kernel_map)` | `kmem_malloc(size, M_WAITOK \| M_ZERO)` / `kmem_free(ptr, size)` |
+| one zeroed physical page | `uvm_pagealloc` | `vm_page_alloczwq` | `vm_page_alloc_noobj(VM_ALLOC_WIRED \| VM_ALLOC_ZERO \| VM_ALLOC_WAITOK)` + `VM_PAGE_TO_PHYS`; free with `vm_page_unwire_noq` + `vm_page_free` |
+| physically contiguous memory | `uvm_pglistalloc` | `contigmalloc` / `contigfree` | `kmem_alloc_contig(size, M_WAITOK \| M_ZERO, 0, ~0, PAGE_SIZE, 0, VM_MEMATTR_WRITE_BACK)` / `kmem_free`; physical address with `vtophys()` |
+| physical address of the guest PML4 | `pm_pdirpa[0]` | `vtophys(pm_pml4)` | `vtophys(pmap->pm_pmltop)` (EPT root; bhyve passes it to `eptp()`) |
 
-### 3.2 Allocazione, lock, atomics
+### 3.2 Allocation, locks, atomics
 
 | | NB | DF | FB 15.1 |
 |---|---|---|---|
 | malloc | `kmem_alloc/kmem_zalloc` | `kmalloc(M_NVMM)` | `malloc(9)`, `MALLOC_DEFINE(M_NVMM, …)`, `M_WAITOK \| M_ZERO` |
-| rwlock macchina | `krwlock_t` | `lockmgr` | `sx(9)` (`sx_slock/sx_xlock/sx_xunlock`, `sx_xlocked`). Non `rwlock(9)`: chi lo tiene dorme (malloc `M_WAITOK`, `vm_map_*`). |
-| mutex vCPU | `kmutex_t` | `lockmgr` esclusivo | `sx(9)` esclusivo. Non `mtx(9)`: è tenuto per tutta `vcpu_run`, che può dormire in `vm_fault`. |
+| machine rwlock | `krwlock_t` | `lockmgr` | `sx(9)` (`sx_slock/sx_xlock/sx_xunlock`, `sx_xlocked`). Not `rwlock(9)`: whoever holds it sleeps (malloc `M_WAITOK`, `vm_map_*`). |
+| vCPU mutex | `kmutex_t` | exclusive `lockmgr` | exclusive `sx(9)`. Not `mtx(9)`: it is held for the whole `vcpu_run`, which can sleep in `vm_fault`. |
 | atomics | `atomic_inc_uint`… | `atomic_add_int`… | `atomic_add_int`, `atomic_subtract_int`, `atomic_load_int`, `atomic_add_64` (`<machine/atomic.h>`) |
-| assert | `KASSERT` | `KKASSERT` | `KASSERT(expr, (msg))` (sintassi diversa: serve un wrapper), `sx_assert(SA_XLOCKED)` |
+| assert | `KASSERT` | `KKASSERT` | `KASSERT(expr, (msg))` (different syntax: a wrapper is needed), `sx_assert(SA_XLOCKED)` |
 | printf | `printf` | `kprintf` | `printf` |
-| tempo | `time_second` | `time_second` | `time_second` |
+| time | `time_second` | `time_second` | `time_second` |
 
 ### 3.3 CPU, per-CPU, preemption, IPI
 
 | | NB | DF | FB 15.1 |
 |---|---|---|---|
-| iterare le CPU | `CPU_INFO_FOREACH` | `globaldata_find(i)` | `CPU_FOREACH(i)` + `pcpu_find(i)`; `mp_ncpus`, `mp_maxid`, `MAXCPU` |
-| CPU corrente | `cpu_number()` | `mycpuid` | `curcpu` / `PCPU_GET(cpuid)` |
-| TSS, GDT, GS base, IDT host (per la VMCS) | `ci_tss`, `ci_gdt`… | `gd_prvspace->common_tss`… | `PCPU_GET(tssp)`, `*PCPU_PTR(gdt)`, `get_pcpu()`, `r_idt.rd_base`, selettore TR `GSEL(GPROC0_SEL, SEL_KPL)` (le stesse di `vmm_host.h`) |
+| iterate over CPUs | `CPU_INFO_FOREACH` | `globaldata_find(i)` | `CPU_FOREACH(i)` + `pcpu_find(i)`; `mp_ncpus`, `mp_maxid`, `MAXCPU` |
+| current CPU | `cpu_number()` | `mycpuid` | `curcpu` / `PCPU_GET(cpuid)` |
+| TSS, GDT, GS base, host IDT (for the VMCS) | `ci_tss`, `ci_gdt`… | `gd_prvspace->common_tss`… | `PCPU_GET(tssp)`, `*PCPU_PTR(gdt)`, `get_pcpu()`, `r_idt.rd_base`, TR selector `GSEL(GPROC0_SEL, SEL_KPL)` (the same as `vmm_host.h`) |
 | cpuset | `kcpuset_t` | `cpumask_t` | `cpuset_t`, `CPU_ISSET`, `CPU_SET_ATOMIC`, `CPU_CLR_ATOMIC`, `all_cpus` |
-| niente preemption | `kpreempt_disable` | `crit_enter` | `critical_enter()` / `critical_exit()` (con interrupt hardware sempre possibili) |
-| legare il thread alla CPU | `curlwp_bind` | non serve | `sched_pin()` / `sched_unpin()` |
-| "devo tornare in userland?" | `preempt_needed()`, `LW_USERRET` | `hvm_break_wanted()`, `LWP_MP_URETMASK` | `td->td_ast != 0 \|\| td->td_owepreempt` (identico a `vcpu_should_yield()` di bhyve) |
-| IPI su una CPU con attesa | `xc_unicast` + `xc_wait` | `lwkt_send_ipiq` + `lwkt_wait_ipiq` | `smp_rendezvous_cpus(set, smp_no_rendezvous_barrier, fn, smp_no_rendezvous_barrier, arg)` |
-| IPI su tutte le CPU | `xc_broadcast` | `lwkt_cpusync_simple` | `smp_rendezvous(NULL, fn, NULL, arg)` (usato da bhyve per VMXON/VMXOFF) |
-| kick di una vCPU in esecuzione | finto TLB shootdown | gd_reqflags | vettore proprio da `lapic_ipi_alloc(pti ? &IDTVEC(justreturn1_pti) : &IDTVEC(justreturn))`, poi `ipi_cpu()`/`ipi_selected()`; liberarlo con `lapic_ipi_free()` allo scarico |
-| sospensione/ripresa S3 (VMXON perso) | pmf | — | `EVENTHANDLER(power_suspend)` → VMXOFF su tutte le CPU, `EVENTHANDLER(power_resume)` → VMXON. Non `vmm_resume_p`: `mp_x86.c` lo chiama solo sulle AP, mai sulla CPU 0 (vedi **F2-3**). |
+| no preemption | `kpreempt_disable` | `crit_enter` | `critical_enter()` / `critical_exit()` (hardware interrupts always possible) |
+| bind the thread to the CPU | `curlwp_bind` | not needed | `sched_pin()` / `sched_unpin()` |
+| "must I return to userland?" | `preempt_needed()`, `LW_USERRET` | `hvm_break_wanted()`, `LWP_MP_URETMASK` | `td->td_ast != 0 \|\| td->td_owepreempt` (identical to bhyve's `vcpu_should_yield()`) |
+| IPI to one CPU, with wait | `xc_unicast` + `xc_wait` | `lwkt_send_ipiq` + `lwkt_wait_ipiq` | `smp_rendezvous_cpus(set, smp_no_rendezvous_barrier, fn, smp_no_rendezvous_barrier, arg)` |
+| IPI to all CPUs | `xc_broadcast` | `lwkt_cpusync_simple` | `smp_rendezvous(NULL, fn, NULL, arg)` (used by bhyve for VMXON/VMXOFF) |
+| kick a running vCPU | fake TLB shootdown | gd_reqflags | own vector from `lapic_ipi_alloc(pti ? &IDTVEC(justreturn1_pti) : &IDTVEC(justreturn))`, then `ipi_cpu()`/`ipi_selected()`; free it with `lapic_ipi_free()` on unload |
+| S3 suspend/resume (VMXON lost) | pmf | — | `EVENTHANDLER(power_suspend)` → VMXOFF on all CPUs, `EVENTHANDLER(power_resume)` → VMXON. Not `vmm_resume_p`: `mp_x86.c` calls it only on APs, never on CPU 0 (see **F2-3**). |
 
-### 3.4 FPU, MSR, registri
+### 3.4 FPU, MSR, registers
 
 | | NB | DF | FB 15.1 |
 |---|---|---|---|
-| liberare la FPU dal thread host | `fpu_kern_enter()` | `kernel_fpu_begin()` | `fpu_kern_enter(curthread, NULL, FPU_KERN_NOCTX)`: salva lo stato utente nel PCB, entra in sezione critica; `fpu_kern_leave(curthread, NULL)` alla fine. Alternativa bhyve: `fpuexit(curthread)` + `fpu_enable()`/`fpu_disable()`. |
-| salvare/caricare la FPU guest | `fpu_area_save/restore(area, mask)` | `fpusave/fpurstor` + CR0.TS | `xsave`/`xrstor` inline con la **maschera della vCPU** (le `fpusave()`/`fpurestore()` di FreeBSD usano la maschera globale `xsave_mask`, non adatta); XCR0 guest con `xsetbv` (già in NVMM) |
-| feature XSAVE e MXCSR mask host | `x86_xsave_features`, `x86_fpu_mxcsr_mask` | `npx_xcr0_mask`, `npx_mxcsr_mask` | `xsave_mask` (o `vmm_host_xcr0` calcolato con `rxcr(0)`), `cpu_mxcsr_mask`, `cpu_max_ext_state_size` |
-| MSR | `rdmsr/wrmsr` | uguali | `rdmsr`, `wrmsr`, `rdmsr_safe` (`<machine/cpufunc.h>`) |
-| CR e DR | `rcr0/lcr0`, `rdr0/ldr0` | `load_cr0`, `load_dr0` | `rcr0/load_cr0`, `rcr4/load_cr4`, `rdr0…rdr7`, `load_dr0…load_dr7` |
-| debug register del thread host | `x86_dbregs_save(curlwp)` | `pcb_flags & PCB_DBREGS` | uguale a DF: `curpcb->pcb_flags & PCB_DBREGS`, `pcb_dr0…pcb_dr7` |
+| free the FPU from the host thread | `fpu_kern_enter()` | `kernel_fpu_begin()` | `fpu_kern_enter(curthread, NULL, FPU_KERN_NOCTX)`: saves user state into the PCB, enters a critical section; `fpu_kern_leave(curthread, NULL)` at the end. bhyve alternative: `fpuexit(curthread)` + `fpu_enable()`/`fpu_disable()`. |
+| save/load the guest FPU | `fpu_area_save/restore(area, mask)` | `fpusave/fpurstor` + CR0.TS | inline `xsave`/`xrstor` with the **vCPU mask** (FreeBSD's `fpusave()`/`fpurestore()` use the global `xsave_mask`, unsuitable); guest XCR0 with `xsetbv` (already in NVMM) |
+| host XSAVE features and MXCSR mask | `x86_xsave_features`, `x86_fpu_mxcsr_mask` | `npx_xcr0_mask`, `npx_mxcsr_mask` | `xsave_mask` (or `vmm_host_xcr0` computed with `rxcr(0)`), `cpu_mxcsr_mask`, `cpu_max_ext_state_size` |
+| MSR | `rdmsr/wrmsr` | same | `rdmsr`, `wrmsr`, `rdmsr_safe` (`<machine/cpufunc.h>`) |
+| CR and DR | `rcr0/lcr0`, `rdr0/ldr0` | `load_cr0`, `load_dr0` | `rcr0/load_cr0`, `rcr4/load_cr4`, `rdr0…rdr7`, `load_dr0…load_dr7` |
+| host thread debug registers | `x86_dbregs_save(curlwp)` | `pcb_flags & PCB_DBREGS` | same as DF: `curpcb->pcb_flags & PCB_DBREGS`, `pcb_dr0…pcb_dr7` |
 | CPUID | `x86_cpuid2` | `cpuid_count` | `cpuid_count(leaf, subleaf, regs[4])`, `do_cpuid`; `cpu_feature2 & CPUID2_VMX`, `cpu_vendor_id == CPU_VENDOR_INTEL` |
 
-### 3.5 Userland, device, modulo
+### 3.5 Userland, device, module
 
 | | NB | DF | FB 15.1 |
 |---|---|---|---|
-| copyin/copyout | uguali | uguali | `copyin`, `copyout` (gli argomenti degli ioctl `_IOR/_IOW` li copia già il kernel, fino a `IOCPARM_MAX` = 8 KiB; i puntatori annidati come `conf` restano a `copyin`) |
-| device node | pseudo-device + `fd_clone` | `make_dev` + `dev_ops` | `make_dev_s(&args, &dev, "nvmm")` con `struct cdevsw { .d_version = D_VERSION, .d_name, .d_open, .d_ioctl }`, `mda_mode = 0640`, gruppo dedicato da decidere |
-| stato per file descriptor | file proprio | `devfs_set_cdevpriv(fp, …)` | `devfs_set_cdevpriv(owner, dtor)` / `devfs_get_cdevpriv(&owner)`; il distruttore chiama `nvmm_kill_machines()` |
-| `O_CLOEXEC` obbligatorio | sì | sì | `d_open` di FreeBSD non vede `O_CLOEXEC` (diventa un flag del descrittore): il controllo va tolto o spostato in libnvmm |
-| comm page nel processo | mmap su `/dev/nvmm` | mappata dal kernel | come DF (`vm_map_find` nel `vmspace` di `curproc`) |
-| modulo | `MODULE(MODULE_CLASS_DRIVER, nvmm, …)` | `DECLARE_MODULE` | `DECLARE_MODULE(nvmm, …, SI_SUB_DRIVERS, SI_ORDER_ANY)` + `MODULE_VERSION(nvmm, 1)`; build con `bsd.kmod.mk` |
-| vmm.ko presente? | — | — | `MOD_SLOCK` + `module_lookupbyname("vmm")` al `MOD_LOAD` (vmm.ko dichiara `DECLARE_MODULE(vmm, …)` + `MODULE_VERSION(vmm, 1)` in `sys/dev/vmm/vmm_dev.c`). Per il caso inverso vedi **D3**. |
+| copyin/copyout | same | same | `copyin`, `copyout` (the kernel already copies the arguments of `_IOR/_IOW` ioctls, up to `IOCPARM_MAX` = 8 KiB; nested pointers such as `conf` stay with `copyin`) |
+| device node | pseudo-device + `fd_clone` | `make_dev` + `dev_ops` | `make_dev_s(&args, &dev, "nvmm")` with `struct cdevsw { .d_version = D_VERSION, .d_name, .d_open, .d_ioctl }`, `mda_mode = 0640`, dedicated group to be decided |
+| per-file-descriptor state | own file | `devfs_set_cdevpriv(fp, …)` | `devfs_set_cdevpriv(owner, dtor)` / `devfs_get_cdevpriv(&owner)`; the destructor calls `nvmm_kill_machines()` |
+| `O_CLOEXEC` mandatory | yes | yes | FreeBSD's `d_open` does not see `O_CLOEXEC` (it becomes a descriptor flag): the check must be removed or moved into libnvmm |
+| comm page in the process | mmap on `/dev/nvmm` | mapped by the kernel | like DF (`vm_map_find` in the `vmspace` of `curproc`) |
+| module | `MODULE(MODULE_CLASS_DRIVER, nvmm, …)` | `DECLARE_MODULE` | `DECLARE_MODULE(nvmm, …, SI_SUB_DRIVERS, SI_ORDER_ANY)` + `MODULE_VERSION(nvmm, 1)`; build with `bsd.kmod.mk` |
+| is vmm.ko present? | — | — | `MOD_SLOCK` + `module_lookupbyname("vmm")` at `MOD_LOAD` (vmm.ko declares `DECLARE_MODULE(vmm, …)` + `MODULE_VERSION(vmm, 1)` in `sys/dev/vmm/vmm_dev.c`). For the opposite case see **D3**. |
 
 ---
 
-## 4. Punti rischiosi (dal più difficile)
+## 4. Risk points (hardest first)
 
-1. **Memoria guest sul pmap EPT di FreeBSD.** Il codice NVMM presume una
-   callback dal pmap; su FreeBSD bisogna invece adottare il protocollo di
-   bhyve (`pm_active`, `pm_eptgen`, SMR, vettore IPI nei flag del pmap). Un
-   errore qui significa TLB stantii: il guest vede pagine già liberate
-   dall'host, cioè corruzione di memoria dell'host. Su Ivy Bridge (3ª gen)
-   l'EPT non ha i bit A/D: serve `PMAP_EMULATE_AD_BITS` e il passaggio da
-   `pmap_emulate_accessed_dirty()` prima di `vm_fault()`.
-2. **Ciclo `vcpu_run` dentro lo scheduler FreeBSD.** Sezione critica,
-   interrupt disabilitati intorno a VM entry, controllo di `td_ast`, segnali
-   (QEMU sveglia i thread vCPU con un segnale), semantica di `ERESTART`
-   negli ioctl FreeBSD (riavvia la syscall: va bene solo se lo stato è
-   coerente), ripristino degli MSR host (`KGSBASE`, `STAR/LSTAR/SFMASK`
-   già gestiti da NVMM; da verificare `TSC_AUX`, `PAT`, `EFER`, e i vettori
-   PTI: sugli Intel di 3ª/4ª gen FreeBSD attiva PTI per Meltdown).
-3. **FPU/XSAVE.** FreeBSD fa lo switch FPU pigro (`fpcurthread`,
-   `PCB_KERNFPU`): se il guest scrive la FPU mentre il kernel crede che sia
-   del thread host, si corrompe lo stato dei processi utente in modo
-   silenzioso. Va provato con un guest che usa AVX e un host che fa lo
-   stesso.
-4. **Convivenza con altri hypervisor.** Se vmm.ko viene caricato *dopo*
-   nvmm.ko, il suo `VMXON` fallisce in silenzio (siamo già in VMX root) e
-   allo scarico fa `load_cr4(rcr4() & ~CR4_VMXE)` mentre la CPU è in VMX
-   operation: **#GP e panic**. Peggio: con `VMPTRLD` bhyve potrebbe
-   eseguire VM dentro il nostro VMXON. VirtualBox (vboxdrv) invece rileva
-   da solo `CR4.VMXE` e si rifiuta.
-5. **Comm page e memoria mappate nel processo.** Ordine di distruzione tra
-   chiusura del descrittore (`cdevpriv` dtor), uscita del processo
-   (vmspace già smontato) e `fork()` (mappature da non ereditare). DragonFly
-   ha un commento proprio su questo in `nvmm.c:154`.
-6. **Scarico del modulo.** Rifiutare con macchine attive, `VMXOFF` e
-   `CR4.VMXE` spento su tutte le CPU, liberare vettore IPI, VPID e regioni
-   VMXON. Un errore qui è un panic al `kldunload`.
-7. **Suspend/resume.** Dopo S3 le CPU escono da VMX: senza hook le VM
-   ripartono su una CPU non in VMX operation. Su un NAS il suspend è raro:
-   fase successiva.
-8. **Correzioni non incrociate tra NetBSD e DragonFly** (§2 punto 11):
-   vanno controllate perché alcune sono di sicurezza.
-9. **libnvmm e QEMU.** Rischio basso: libnvmm è userland portabile;
-   QEMU abilita NVMM solo con `host_os == 'netbsd'` in `meson.build`,
-   quindi serve una patch di build più gli `#include` di sistema.
+1. **Guest memory on FreeBSD's EPT pmap.** The NVMM code assumes a callback
+   from the pmap; on FreeBSD we must instead adopt bhyve's protocol
+   (`pm_active`, `pm_eptgen`, SMR, IPI vector in the pmap flags). A mistake
+   here means stale TLBs: the guest sees pages already freed by the host,
+   i.e. host memory corruption. On Ivy Bridge (3rd gen) EPT has no A/D
+   bits: `PMAP_EMULATE_AD_BITS` is needed, together with going through
+   `pmap_emulate_accessed_dirty()` before `vm_fault()`.
+2. **The `vcpu_run` loop inside the FreeBSD scheduler.** Critical section,
+   interrupts disabled around VM entry, checking `td_ast`, signals (QEMU
+   wakes vCPU threads with a signal), `ERESTART` semantics in FreeBSD
+   ioctls (restarts the syscall: fine only if the state is consistent),
+   restoring host MSRs (`KGSBASE`, `STAR/LSTAR/SFMASK` already handled by
+   NVMM; `TSC_AUX`, `PAT`, `EFER` and the PTI vectors to be verified: on
+   3rd/4th-gen Intel FreeBSD enables PTI for Meltdown).
+3. **FPU/XSAVE.** FreeBSD does lazy FPU switching (`fpcurthread`,
+   `PCB_KERNFPU`): if the guest writes the FPU while the kernel believes it
+   belongs to the host thread, the state of user processes is silently
+   corrupted. Must be tested with a guest that uses AVX and a host that
+   does the same.
+4. **Coexistence with other hypervisors.** If vmm.ko is loaded *after*
+   nvmm.ko, its `VMXON` fails silently (we are already in VMX root) and on
+   unload it does `load_cr4(rcr4() & ~CR4_VMXE)` while the CPU is in VMX
+   operation: **#GP and panic**. Worse: with `VMPTRLD` bhyve could run VMs
+   inside our VMXON. VirtualBox (vboxdrv), on the other hand, detects
+   `CR4.VMXE` by itself and refuses.
+5. **Comm page and memory mapped into the process.** Destruction order
+   between descriptor close (`cdevpriv` dtor), process exit (vmspace
+   already torn down) and `fork()` (mappings not to be inherited).
+   DragonFly has a dedicated comment on this at `nvmm.c:154`.
+6. **Module unload.** Refuse with active machines, `VMXOFF` and `CR4.VMXE`
+   cleared on all CPUs, free the IPI vector, VPID and VMXON regions. A
+   mistake here is a panic at `kldunload`.
+7. **Suspend/resume.** After S3 the CPUs leave VMX: without hooks the VMs
+   restart on a CPU that is not in VMX operation. On a NAS suspend is
+   rare: later phase.
+8. **Fixes not cross-checked between NetBSD and DragonFly** (§2 point 11):
+   must be checked because some are security-related.
+9. **libnvmm and QEMU.** Low risk: libnvmm is portable userland; QEMU
+   enables NVMM only with `host_os == 'netbsd'` in `meson.build`, so a
+   build patch plus system `#include`s are needed.
 
 ---
 
 ## 5. Roadmap
 
-Ogni fase finisce con un modulo che si carica e si scarica senza panic
-sulla tua macchina di test, e con un commit per passo logico.
+Each phase ends with a module that loads and unloads without panic on your
+test machine, and with one commit per logical step.
 
-| Fase | Contenuto | Test di accettazione (tuo, su hardware dedicato) |
+| Phase | Content | Acceptance test (yours, on dedicated hardware) |
 |---|---|---|
-| **1. Scheletro** | `sys/modules/nvmm/Makefile`, `sys/dev/nvmm/`: frontend NetBSD convertito alle `os_*`, ramo `__FreeBSD__` in `nvmm_os.h`, `nvmm_freebsd.c` con device e modulo; `vmx_ident` reale (VMX, EPT, unrestricted guest, INVEPT/INVVPID) senza VMXON; rifiuto se vmm.ko è presente; `/dev/nvmm` con `NVMM_IOC_CAPABILITY` funzionante e `ENOSYS` per il resto | build pulita; `kldload` su i5 → messaggio "attached"; su CPU senza VMX/EPT/UG → rifiuto con messaggio, niente panic; con vmm.ko caricato → rifiuto; un piccolo programma legge la capability; `kldunload` pulito |
-| **2. VMXON per CPU** | `vmx_init/fini`: `IA32_FEATURE_CONTROL`, `CR4.VMXE`, regioni VMXON, `smp_rendezvous`, VMXOFF allo scarico, sospensione/ripresa (F2-1..3) | load/unload ripetuti 100 volte; `kldload vmm` dopo nvmm rifiutato (secondo **D3**) |
-| **3. Macchina e vCPU** | vmspace EPT, VMCS, VPID, MSR/I/O bitmap, comm page nel processo, ioctl create/destroy/configure/setstate/getstate | creazione e distruzione di 128 macchine; uscita del processo senza distruggere → nessun leak (`vmstat -m`, `sysctl vm.stats`) |
-| **4. Memoria guest** | `hva_map/unmap`, `gpa_map/unmap`, oggetti VM, fault, protocollo `pm_eptgen` | test che mappa, scrive dall'host e rilegge dal pmap guest; unmap mentre un'altra vCPU gira |
-| **5. vcpu_run** | ciclo di esecuzione, uscite, iniezione eventi, FPU, segnali | guest minimale (pochi byte di codice in real mode che fa `out` e `hlt`), poi un kernel Linux con `-kernel` |
-| **6. libnvmm** | port di `lib/libnvmm` DragonFly (Makefile `bsd.lib.mk`, header), nvmmctl(8) | i test di libnvmm (`tests/lib/libnvmm` di NetBSD/DragonFly) |
-| **7. QEMU `accel=nvmm`** | patch a `meson.build` (`host_os == 'freebsd'`), header, port in `emulators/qemu` locale | FreeBSD e Linux guest con `-accel nvmm`, confronto con TCG; poi l'integrazione nel modulo VM di FreedomNAS |
-| **8. SVM** | backend AMD | come le fasi 5–7 su una macchina AMD |
+| **1. Skeleton** | `sys/modules/nvmm/Makefile`, `sys/dev/nvmm/`: NetBSD frontend converted to `os_*`, `__FreeBSD__` branch in `nvmm_os.h`, `nvmm_freebsd.c` with device and module; real `vmx_ident` (VMX, EPT, unrestricted guest, INVEPT/INVVPID) without VMXON; refusal if vmm.ko is present; `/dev/nvmm` with working `NVMM_IOC_CAPABILITY` and `ENOSYS` for the rest | clean build; `kldload` on the i5 → "attached" message; on a CPU without VMX/EPT/UG → refusal with message, no panic; with vmm.ko loaded → refusal; a small program reads the capability; clean `kldunload` |
+| **2. VMXON per CPU** | `vmx_init/fini`: `IA32_FEATURE_CONTROL`, `CR4.VMXE`, VMXON regions, `smp_rendezvous`, VMXOFF on unload, suspend/resume (F2-1..3) | load/unload repeated 100 times; `kldload vmm` after nvmm refused (per **D3**) |
+| **3. Machine and vCPU** | EPT vmspace, VMCS, VPID, MSR/I/O bitmaps, comm page in the process, create/destroy/configure/setstate/getstate ioctls | creation and destruction of 128 machines; process exit without destroying → no leak (`vmstat -m`, `sysctl vm.stats`) |
+| **4. Guest memory** | `hva_map/unmap`, `gpa_map/unmap`, VM objects, faults, `pm_eptgen` protocol | test that maps, writes from the host and reads back from the guest pmap; unmap while another vCPU is running |
+| **5. vcpu_run** | execution loop, exits, event injection, FPU, signals | minimal guest (a few bytes of real-mode code doing `out` and `hlt`), then a Linux kernel with `-kernel` |
+| **6. libnvmm** | port of DragonFly's `lib/libnvmm` (`bsd.lib.mk` Makefile, headers), nvmmctl(8) | libnvmm tests (`tests/lib/libnvmm` from NetBSD/DragonFly) |
+| **7. QEMU `accel=nvmm`** | patch to `meson.build` (`host_os == 'freebsd'`), headers, port in local `emulators/qemu` | FreeBSD and Linux guests with `-accel nvmm`, comparison with TCG; then integration into FreedomNAS's VM module |
+| **8. SVM** | AMD backend | as phases 5–7 on an AMD machine |
 
-Fasi trasversali, da fare quando servono: suspend/resume, incrocio delle
-correzioni NetBSD↔DragonFly, sysctl/statistiche, pacchetto FreeBSD.
+Cross-cutting phases, to be done when needed: suspend/resume, cross-checking
+NetBSD↔DragonFly fixes, sysctl/statistics, FreeBSD package.
 
 ---
 
-## 6. Decisioni prese (2026-11-24)
+## 6. Decisions taken (2026-11-24)
 
-| | Decisione | Note |
+| | Decision | Notes |
 |---|---|---|
-| **D1. ABI verso userland** | **NetBSD**: kernel v2, libnvmm v2, `comm->stop` / `nvmm_vcpu_stop()`, `NVMM_VCPU_CONF_XCR0_MASK` | più completa; QEMU la usa già com'è. Più lavoro: base NetBSD convertita alle `os_*` (vedi §2) e comm page via `d_mmap_single`. |
-| **D2. Memoria guest** | **paginabile** (`OBJT_SWAP`, fault su EPT violation) | la cablata si aggiunge dopo, quando la paginabile è stabile: una cosa alla volta, per sapere da dove arrivano i problemi. |
-| **D3. vmm.ko caricato dopo nvmm.ko** | nvmm.ko dichiara anche **`MODULE_VERSION(vmm, 1)`** | il linker rifiuta vmm.ko prima di eseguirne il codice; più il controllo al caricamento di nvmm.ko se vmm è già presente. |
-| Permessi di `/dev/nvmm` | `root:nvmm 0660`, GID fisso 402 (deciso 2026-11-25) | il kernel non risolve i nomi dei gruppi: il pacchetto crea `nvmm` con lo stesso GID, libero nel registro GIDs dei port. |
-| Repo | `~/git-projects/freedomnas/freebsd-nvmm`, commit locali | nessun remoto finché non lo crei tu. |
-| Copyright dei file nuovi | `Sarah Chiandotto` | confermato 2026-11-25. |
+| **D1. ABI towards userland** | **NetBSD**: kernel v2, libnvmm v2, `comm->stop` / `nvmm_vcpu_stop()`, `NVMM_VCPU_CONF_XCR0_MASK` | more complete; QEMU already uses it as-is. More work: NetBSD base converted to `os_*` (see §2) and comm page via `d_mmap_single`. |
+| **D2. Guest memory** | **pageable** (`OBJT_SWAP`, fault on EPT violation) | wired memory is added later, once the pageable one is stable: one thing at a time, so we know where problems come from. |
+| **D3. vmm.ko loaded after nvmm.ko** | nvmm.ko also declares **`MODULE_VERSION(vmm, 1)`** | the linker refuses vmm.ko before running its code; plus the check at nvmm.ko load time if vmm is already present. |
+| `/dev/nvmm` permissions | `root:nvmm 0660`, fixed GID 402 (decided 2026-11-25) | the kernel does not resolve group names: the package creates `nvmm` with the same GID, free in the ports GIDs registry. |
+| Repo | `~/git-projects/freedomnas/freebsd-nvmm`, local commits | no remote until you create one. |
+| Copyright of new files | `Sarah Chiandotto` | confirmed 2026-11-25. |
 
-### Decisioni della fase 2 (2026-11-25)
+### Phase 2 decisions (2026-11-25)
 
-| | Decisione | Note |
+| | Decision | Notes |
 |---|---|---|
-| **F2-1. VMXON fallisce su una CPU** | **rifiuto pulito**: esito registrato CPU per CPU, VMXOFF su quelle già accese, `kldload` fallisce con messaggio che nomina la CPU | NetBSD fa panic; senza console sarebbe una macchina che smette di rispondere. |
-| **F2-2. `CR4.VMXE` già acceso al caricamento** | **rifiuto**: "VMX already in use by another hypervisor" | un altro hypervisor (es. VirtualBox con una VM accesa) è in VMX root; allo scarico gli spegneremmo VMX sotto i piedi. |
-| **F2-3. Ripresa da S3** | **subito**, via `power_suspend`/`power_resume` → `nvmm_suspend()`/`nvmm_resume()` del frontend → VMXOFF/VMXON su tutte le CPU | scelto `power_*` invece di `vmm_resume_p` perché quest'ultimo non copre la CPU 0. Non provabile sulla macchina senza schermo. |
+| **F2-1. VMXON fails on one CPU** | **clean refusal**: outcome recorded CPU by CPU, VMXOFF on those already enabled, `kldload` fails with a message naming the CPU | NetBSD panics; without a console that would be a machine that stops responding. |
+| **F2-2. `CR4.VMXE` already set at load** | **refusal**: "VMX already in use by another hypervisor" | another hypervisor (e.g. VirtualBox with a running VM) is in VMX root; on unload we would switch VMX off under its feet. |
+| **F2-3. Resume from S3** | **right away**, via `power_suspend`/`power_resume` → the frontend's `nvmm_suspend()`/`nvmm_resume()` → VMXOFF/VMXON on all CPUs | `power_*` chosen over `vmm_resume_p` because the latter does not cover CPU 0. Not testable on the machine without a display. |
 
-### Decisioni della fase 3 (2026-11-25)
+### Phase 3 decisions (2026-11-25)
 
-| | Decisione | Note |
+| | Decision | Notes |
 |---|---|---|
-| **P3-1. VMCS e migrazione delle vCPU** | **come NetBSD/DragonFly**: la VMCS resta caricata sull'ultima CPU, VMCLEAR remoto via IPI (`smp_rendezvous_cpus`) solo quando la vCPU cambia CPU | codice già provato in due sistemi, portato quasi riga per riga. |
-| **P3-2. Verifica dei leak** | **contatori sysctl in sola lettura** `hw.nvmm.machines`, `hw.nvmm.vcpus`, `hw.nvmm.kpages` | devono tornare a 0 dopo ogni prova; utili poi al modulo VM di FreedomNAS. |
-| **P3-3. Strumento di prova** | **`tools/nvmmtest`** con ioctl diretti ora; **i test di libnvmm di NetBSD dopo la fase 5** | una cosa alla volta: libnvmm resta alla fase 6, i suoi test servono `vcpu_run`. |
+| **P3-1. VMCS and vCPU migration** | **as NetBSD/DragonFly**: the VMCS stays loaded on the last CPU, remote VMCLEAR via IPI (`smp_rendezvous_cpus`) only when the vCPU changes CPU | code already proven in two systems, ported almost line by line. |
+| **P3-2. Leak verification** | **read-only sysctl counters** `hw.nvmm.machines`, `hw.nvmm.vcpus`, `hw.nvmm.kpages` | must return to 0 after every test; later useful for FreedomNAS's VM module. |
+| **P3-3. Test tool** | **`tools/nvmmtest`** with direct ioctls now; **NetBSD's libnvmm tests after phase 5** | one thing at a time: libnvmm stays at phase 6, its tests need `vcpu_run`. |
 
-Per il resto la fase 3 segue bhyve e NetBSD: vmspace con pmap EPT
-(`pmap_pinit_type(PT_EPT)`, `PMAP_EMULATE_AD_BITS` senza bit A/D), vettore
-IPI per le invalidazioni EPT allocato al caricamento con `lapic_ipi_alloc`
-(ripiego `IPI_AST`, anticipato dalla fase 5 perché il pmap EPT lo vuole già
-alla creazione), ioctl aperti solo per macchine e vCPU (memoria e
-`vcpu_run` restano `ENOSYS`).
+For the rest, phase 3 follows bhyve and NetBSD: vmspace with EPT pmap
+(`pmap_pinit_type(PT_EPT)`, `PMAP_EMULATE_AD_BITS` without A/D bits), IPI
+vector for EPT invalidations allocated at load with `lapic_ipi_alloc`
+(fallback `IPI_AST`, brought forward from phase 5 because the EPT pmap
+already wants it at creation), ioctls open only for machines and vCPUs
+(memory and `vcpu_run` stay `ENOSYS`).
 
-### Decisioni della fase 4 (2026-11-25)
+### Phase 4 decisions (2026-11-25)
 
-| | Decisione | Note |
+| | Decision | Notes |
 |---|---|---|
-| **P4-1. Provare la memoria prima che un guest giri** | **ioctl di debug solo nella build di prova** (`make -DNVMM_DEBUG`): dato un gpa, fault attraverso il pmap EPT e lettura/scrittura della pagina fisica che il guest vedrebbe | la parte più rischiosa (fault e mappature EPT) provata da sola, prima di mescolarla con `vcpu_run`. Il modulo normale non ha l'ioctl. |
+| **P4-1. Testing memory before a guest runs** | **debug ioctl only in the test build** (`make -DNVMM_DEBUG`): given a gpa, fault through the EPT pmap and read/write the physical page the guest would see | the riskiest part (faults and EPT mappings) tested on its own, before mixing it with `vcpu_run`. The normal module does not have the ioctl. |
 
-Fault come bhyve: `pmap_emulate_accessed_dirty()` (solo CPU senza bit A/D
-dell'EPT, es. Ivy Bridge) e poi `vm_fault()` sul vmspace EPT. Sulla
-macchina di test (Haswell, bit A/D presenti) l'emulazione non viene
-esercitata. Il protocollo di invalidazione (`pm_active`, `pm_eptgen`, SMR)
-serve solo con un guest in esecuzione: fase 5.
+Faults like bhyve: `pmap_emulate_accessed_dirty()` (only on CPUs without EPT
+A/D bits, e.g. Ivy Bridge) and then `vm_fault()` on the EPT vmspace. On the
+test machine (Haswell, A/D bits present) the emulation is not exercised. The
+invalidation protocol (`pm_active`, `pm_eptgen`, SMR) is only needed with a
+running guest: phase 5.
 
-### Decisioni della fase 5 (2026-11-25)
+### Phase 5 decisions (2026-11-25)
 
-| | Decisione | Note |
+| | Decision | Notes |
 |---|---|---|
-| **P5-1. Sotto-passi** | **5a** assembly, ciclo, uscite HLT/I/O/EPT violation, interrupt e NMI; **5b** uscite MMIO e protocollo EPT sotto carico; **5c** CPUID con maschere, MSR, CR, XSETBV; **5d** FPU, registri di debug, TSC; **5e** segnali, `comm->stop`, prelazione. Ognuno provato sulla macchina | senza console un panic va attribuito a un pezzo solo. L'uscita EPT violation è passata dal 5b al 5a: con memoria paginabile ogni primo accesso a una pagina la produce, il guest non legge nemmeno la prima istruzione senza. |
-| **P5-2. FPU** | **come NetBSD**: `fpu_kern_enter(FPU_KERN_NOCTX)` e XRSTOR/XSAVE dello stato guest intorno a ogni ingresso | semplice, e lo stato FPU dei processi host non è mai esposto al guest; l'ottimizzazione pigra alla bhyve si valuta dopo. |
-| **P5-3. Criterio di fine fase** | **micro-guest in `nvmmtest`**; l'avvio di Linux passa alla fase 7 con QEMU | senza libnvmm e QEMU servirebbe un loader usa e getta. |
+| **P5-1. Sub-steps** | **5a** assembly, loop, HLT/I/O/EPT violation exits, interrupts and NMI; **5b** MMIO exits and EPT protocol under load; **5c** CPUID with masks, MSR, CR, XSETBV; **5d** FPU, debug registers, TSC; **5e** signals, `comm->stop`, preemption. Each tested on the machine | without a console a panic must be attributable to a single piece. The EPT violation exit moved from 5b to 5a: with pageable memory every first access to a page produces it, the guest cannot even read its first instruction without it. |
+| **P5-2. FPU** | **like NetBSD**: `fpu_kern_enter(FPU_KERN_NOCTX)` and XRSTOR/XSAVE of the guest state around every entry | simple, and the FPU state of host processes is never exposed to the guest; the lazy bhyve-style optimization will be evaluated later. |
+| **P5-3. End-of-phase criterion** | **micro-guest in `nvmmtest`**; booting Linux moves to phase 7 with QEMU | without libnvmm and QEMU we would need a throwaway loader. |
 
-Seguono bhyve senza scelte: protocollo EPT (`pm_active`, SMR, `pm_eptgen`,
-INVEPT), ripristino di GDTR/IDTR (limiti) e LDTR dopo ogni uscita, NMI
-dell'host rilanciati con `int $2`.
+They follow bhyve without choices: EPT protocol (`pm_active`, SMR,
+`pm_eptgen`, INVEPT), restoring GDTR/IDTR (limits) and LDTR after every
+exit, host NMIs re-raised with `int $2`.
 
-### Decisioni della fase 6 (2026-11-25)
+### Phase 6 decisions (2026-11-25)
 
-| | Decisione | Note |
+| | Decision | Notes |
 |---|---|---|
-| **P6-1. Dove si installa** | **percorsi del sistema base**: `/usr/lib/libnvmm.so.0`, `/usr/include/nvmm.h` e `/usr/include/dev/nvmm/`, `/usr/sbin/nvmmctl`, man in `/usr/share/man` | nvmm prende il posto di vmm nel sistema; con pkgbase i file arrivano come pacchetto, quindi non si mescolano con quelli di FreeBSD senza controllo. |
-| **P6-2. Test di NetBSD** | **test ATF lanciati con `kyua`** (nel sistema base di FreeBSD): gli script `t_io_assist`/`t_mem_assist` di NetBSD con i loro programmi, installati in `/usr/tests/lib/libnvmm` | struttura di NetBSD conservata, risultato leggibile con `kyua report`; i programmi restano lanciabili anche a mano. |
+| **P6-1. Where it installs** | **base-system paths**: `/usr/lib/libnvmm.so.0`, `/usr/include/nvmm.h` and `/usr/include/dev/nvmm/`, `/usr/sbin/nvmmctl`, man pages in `/usr/share/man` | nvmm takes the place of vmm in the system; with pkgbase the files arrive as a package, so they are not mixed with FreeBSD's without control. |
+| **P6-2. NetBSD tests** | **ATF tests run with `kyua`** (in FreeBSD's base system): NetBSD's `t_io_assist`/`t_mem_assist` scripts with their programs, installed in `/usr/tests/lib/libnvmm` | NetBSD's structure preserved, result readable with `kyua report`; the programs can still be run by hand. |
 
-### Decisioni della fase 7 (2026-11-25)
+### Phase 7 decisions (2026-11-25)
 
-| | Decisione | Note |
+| | Decision | Notes |
 |---|---|---|
-| **P7-1. Come arriva QEMU** | **stesso port `emulators/qemu`** con la patch in `files/`, nel repo pkg di FreedomNAS a priorità più alta | come Pi-hole: sorgente upstream + `files/patch-*`; il pacchetto resta `qemu`. La patch di `meson.build` va poi proposta a QEMU upstream. |
-| **P7-2. Versione** | **quella del port FreeBSD** | release stabile, quella che userebbero gli utenti. |
-| **P7-3. Macchina di test e criterio** | pacchetti di compilazione da `pkg`; guest: immagine ufficiale FreeBSD 15.1 e **Alpine** (virt); fine fase = entrambi fino al login con `-accel nvmm`, tempi confrontati con TCG | prima QEMU compilato a mano con la patch, poi il port. |
+| **P7-1. How QEMU arrives** | **same `emulators/qemu` port** with the patch in `files/`, in FreedomNAS's pkg repo at higher priority | like Pi-hole: upstream source + `files/patch-*`; the package stays `qemu`. The `meson.build` patch will then be proposed to upstream QEMU. |
+| **P7-2. Version** | **the one in the FreeBSD port** | stable release, the one users would run. |
+| **P7-3. Test machine and criterion** | build packages from `pkg`; guests: official FreeBSD 15.1 image and **Alpine** (virt); end of phase = both up to login with `-accel nvmm`, timings compared with TCG | first QEMU built by hand with the patch, then the port. |
 
-Il resto di `vmx_init` NetBSD (bitmap VPID, tipo di INVEPT/INVVPID, tipo
-EPTP, L1TF, leaf CPUID massimi) arriva con la fase 3, dove viene usato. Il
-vettore IPI per i kick delle vCPU arriva con la fase 5.
+The rest of NetBSD's `vmx_init` (VPID bitmap, INVEPT/INVVPID type, EPTP
+type, L1TF, maximum CPUID leaves) arrives with phase 3, where it is used.
+The IPI vector for vCPU kicks arrives with phase 5.
 
 ---
 
-## 7. Build e test
+## 7. Build and test
 
-La compilazione si fa sulla macchina di test (Intel i5), avviata da un
-disco dedicato con **solo FreeBSD 15.1**: nessun FreedomNAS, così il
-disco di FreedomNAS resta com'è.
+Compilation is done on the test machine (Intel i5), booted from a dedicated
+disk with **FreeBSD 15.1 only**: no FreedomNAS, so FreedomNAS's disk stays
+as it is.
 
-Il disco (Hitachi 320 GB) si prepara dal PC con
-`tools/devbox/make-devbox.sh`. Lo script usa `freebsd/qemu-driver.sh`
-dell'image builder senza modificarlo: avvia l'immagine VM ufficiale di
-FreeBSD 15.1 e le passa il disco come secondo disco, poi
-`tools/devbox/devbox-in-guest.sh` fa questo:
+The disk (Hitachi 320 GB) is prepared from the PC with
+`tools/devbox/make-devbox.sh`. The script uses the image builder's
+`freebsd/qemu-driver.sh` without modifying it: it boots the official
+FreeBSD 15.1 VM image and hands it the disk as a second disk, then
+`tools/devbox/devbox-in-guest.sh` does the following:
 
-- GPT su tutto il disco: `freebsd-boot` (gptboot, avvio BIOS), ESP FAT32
-  (avvio UEFI), swap 8 GiB, UFS per il resto; etichette `nvmm*`, quindi il
-  disco si sposta su qualunque macchina;
-- sistema base da pkgbase (`FreeBSD-set-minimal`, `-base`, `-kernels`:
-  compilatore e header inclusi) all'ultimo patch level di 15.1, con il
-  repository FreeBSD-base attivo per `pkg upgrade`;
-- `git-lite`, `sudo`, `rsync`; sorgenti `releng/15.1` in `/usr/src`
-  (stesso patch level del kernel);
-- `sshd`, DHCP su qualunque scheda, hostname `nvmm-dev`, utente `admin`
-  (gruppo wheel, sudo senza password) e `root` con password
-  `freedomnas` e la tua chiave SSH.
+- GPT over the whole disk: `freebsd-boot` (gptboot, BIOS boot), FAT32 ESP
+  (UEFI boot), 8 GiB swap, UFS for the rest; labels `nvmm*`, so the disk
+  can be moved to any machine;
+- base system from pkgbase (`FreeBSD-set-minimal`, `-base`, `-kernels`:
+  compiler and headers included) at the latest 15.1 patch level, with the
+  FreeBSD-base repository enabled for `pkg upgrade`;
+- `git-lite`, `sudo`, `rsync`; `releng/15.1` sources in `/usr/src` (same
+  patch level as the kernel);
+- `sshd`, DHCP on any NIC, hostname `nvmm-dev`, user `admin` (wheel group,
+  passwordless sudo) and `root` with password `freedomnas` and your SSH key.
 
-## 8. Stato della fase 1 (2026-11-24)
+## 8. Phase 1 status (2026-11-24)
 
-Fatto, compilato pulito (`-Werror`) sul disco di sviluppo (15.1-p7):
+Done, builds clean (`-Werror`) on the development disk (15.1-p7):
 
-- `nvmm.ko`: frontend NetBSD sulle `os_*`, glue FreeBSD (`/dev/nvmm`
-  `root:wheel 0600`, `d_mmap_single` per la comm page), `vmx_ident`
-  completo con letture MSR protette (`rdmsr_safe`) e messaggi per VMX
-  disabilitato nel firmware, EPT, unrestricted guest e VPID mancanti;
-  `NVMM_IOC_CAPABILITY` funzionante, gli altri ioctl rispondono `ENOSYS`;
-- tutti i simboli esterni del modulo esistono nel kernel 15.1-p7;
-- `tools/nvmmcap`: legge la capability e controlla `ENOSYS`.
+- `nvmm.ko`: NetBSD frontend on `os_*`, FreeBSD glue (`/dev/nvmm`
+  `root:wheel 0600`, `d_mmap_single` for the comm page), complete
+  `vmx_ident` with protected MSR reads (`rdmsr_safe`) and messages for VMX
+  disabled in the firmware, missing EPT, unrestricted guest and VPID;
+  `NVMM_IOC_CAPABILITY` working, the other ioctls answer `ENOSYS`;
+- all external symbols of the module exist in the 15.1-p7 kernel;
+- `tools/nvmmcap`: reads the capability and checks `ENOSYS`.
 
-Provato in una VM FreeBSD usa e getta su CPU AMD (mai sul PC di lavoro):
-rifiuto pulito "this CPU is not supported"; con vmm.ko caricato il linker
-rifiuta nvmm.ko. La prima versione andava in **panic** proprio nel rifiuto:
-FreeBSD manda `MOD_UNLOAD` anche dopo un `MOD_LOAD` fallito, e
-`nvmm_fini()` girava su un modulo mai inizializzato. Corretto.
+Tested in a throwaway FreeBSD VM on an AMD CPU (never on the work PC): clean
+refusal "this CPU is not supported"; with vmm.ko loaded the linker refuses
+nvmm.ko. The first version **panicked** in that very refusal: FreeBSD sends
+`MOD_UNLOAD` even after a failed `MOD_LOAD`, and `nvmm_fini()` ran on a
+never-initialized module. Fixed.
 
-Correzioni a bug NetBSD trovati nel porting (da segnalare upstream):
-`nvmm_enter_sig()` restituisce 0 dopo un'attesa interrotta (poi
-`nvmm_exit()` sbilancia il contatore), `nvmm_kill_machines()` perde la comm
-object, `gpa_unmap` rifiuta l'ultima pagina (DragonFly l'ha già corretto).
+Fixes to NetBSD bugs found while porting (to report upstream):
+`nvmm_enter_sig()` returns 0 after an interrupted wait (then `nvmm_exit()`
+unbalances the counter), `nvmm_kill_machines()` leaks the comm object,
+`gpa_unmap` rejects the last page (DragonFly has already fixed it).
 
-### Test sulla macchina di test (i5)
+### Test on the test machine (i5)
 
 ```sh
-cd ~admin && git clone <questo repo> freebsd-nvmm   # o rsync dal PC
+cd ~admin && git clone <this repo> freebsd-nvmm   # or rsync from the PC
 cd freebsd-nvmm/sys/modules/nvmm && make
 cd ../../../tools/nvmmcap && make
 
 sudo kldload ../../sys/modules/nvmm/nvmm.ko && dmesg | tail -3
-#   atteso: "nvmm: attached, using backend x86-vmx"
-./nvmmcap                     # atteso: version 2 ... "OK"
-sudo kldload vmm              # atteso: rifiutato,
+#   expected: "nvmm: attached, using backend x86-vmx"
+./nvmmcap                     # expected: version 2 ... "OK"
+sudo kldload vmm              # expected: refused,
 dmesg | tail -2               #   "interface vmm.1 already present in the KLD 'nvmm.ko'"
-sudo kldunload nvmm           # atteso: pulito
+sudo kldunload nvmm           # expected: clean
 sudo kldload vmm && sudo kldload ../../sys/modules/nvmm/nvmm.ko
-#   atteso: nvmm rifiutato dal linker; poi: sudo kldunload vmm
+#   expected: nvmm refused by the linker; then: sudo kldunload vmm
 ```
 
-Con `boot -v` (o `sysctl debug.bootverbose=1` prima del load) il modulo
-stampa anche se l'EPT ha i bit A/D (Haswell sì, Ivy Bridge no) e la
-maschera XCR0.
+With `boot -v` (or `sysctl debug.bootverbose=1` before the load) the module
+also prints whether EPT has A/D bits (Haswell yes, Ivy Bridge no) and the
+XCR0 mask.
 
-Sulla macchina di test:
+On the test machine:
 
 ```sh
-cd /percorso/freebsd-nvmm/sys/modules/nvmm
+cd /path/freebsd-nvmm/sys/modules/nvmm
 make
-kldload ./nvmm.ko && dmesg | tail      # solo tu, sull'hardware di test
+kldload ./nvmm.ko && dmesg | tail      # only you, on the test hardware
 ```
 
-Io lì compilo e basta: `kldload`/`kldunload` li fai tu.
+I only build there: you run `kldload`/`kldunload`.
 
-### Risultato sulla macchina di test (2026-11-25)
+### Result on the test machine (2026-11-25)
 
-Intel Core i5-4440 (Haswell), FreeBSD 15.1-RELEASE-p7, disco
-`netfreebsd` via USB. Repo copiato con `git archive` + `tar` su SSH,
-build pulita (`-Werror`) di `nvmm.ko` e `nvmmcap` sulla macchina.
+Intel Core i5-4440 (Haswell), FreeBSD 15.1-RELEASE-p7, `netfreebsd` disk
+over USB. Repo copied with `git archive` + `tar` over SSH, clean build
+(`-Werror`) of `nvmm.ko` and `nvmmcap` on the machine.
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
 | `kldload nvmm.ko` (bootverbose) | ok: "VMX EPT A/D bits present, XCR0 mask 0x7", "attached, using backend x86-vmx"; `/dev/nvmm` `root:wheel 0600` |
-| `nvmmcap` | ok: version 2, state_size 1008, 128 macchine, 256 vCPU, xcr0 0x7, `MACHINE_CREATE` → `ENOSYS` |
-| `kldload vmm` con nvmm caricato | rifiutato da `kldload(8)` stesso ("module already loaded or in kernel"): trova `vmm` via `modfind` grazie a `MODULE_VERSION(vmm, 1)`, prima ancora del linker |
-| `kldunload nvmm` | ok, `/dev/nvmm` sparito |
-| `kldload vmm` poi `nvmm.ko` | nvmm rifiutato dal linker: "interface vmm.1 already present in the KLD 'vmm.ko'!" |
-| `kldunload vmm` | ok, sistema pulito |
+| `nvmmcap` | ok: version 2, state_size 1008, 128 machines, 256 vCPUs, xcr0 0x7, `MACHINE_CREATE` → `ENOSYS` |
+| `kldload vmm` with nvmm loaded | refused by `kldload(8)` itself ("module already loaded or in kernel"): it finds `vmm` via `modfind` thanks to `MODULE_VERSION(vmm, 1)`, even before the linker |
+| `kldunload nvmm` | ok, `/dev/nvmm` gone |
+| `kldload vmm` then `nvmm.ko` | nvmm refused by the linker: "interface vmm.1 already present in the KLD 'vmm.ko'!" |
+| `kldunload vmm` | ok, system clean |
 
-Nessun panic. Il messaggio "failed to load CTF for nvmm.ko" è solo
-informativo (modulo senza sezione CTF per DTrace). Fase 1 chiusa.
+No panic. The "failed to load CTF for nvmm.ko" message is informational only
+(module without a CTF section for DTrace). Phase 1 closed.
 
-## 9. Fase 2: VMXON per CPU (2026-11-25)
+## 9. Phase 2: VMXON per CPU (2026-11-25)
 
-Fatto (commit `8f542fc`, `70349a8`): regioni VMXON per CPU, lock di
-`IA32_FEATURE_CONTROL` se libero, `CR4.VMXE` + VMXON in `smp_rendezvous`
-con esito per CPU; rifiuto pulito se `CR4.VMXE` è già acceso (F2-2) o se
-VMXON fallisce su una CPU, con rollback sulle altre (F2-1); VMXOFF allo
-scarico; sospensione/ripresa via `power_suspend`/`power_resume` (F2-3).
+Done (commits `8f542fc`, `70349a8`): per-CPU VMXON regions, lock of
+`IA32_FEATURE_CONTROL` if unlocked, `CR4.VMXE` + VMXON in `smp_rendezvous`
+with per-CPU outcome; clean refusal if `CR4.VMXE` is already set (F2-2) or
+if VMXON fails on a CPU, with rollback on the others (F2-1); VMXOFF on
+unload; suspend/resume via `power_suspend`/`power_resume` (F2-3).
 
-Sulla macchina di test (i5-4440, 4 CPU):
+On the test machine (i5-4440, 4 CPUs):
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
 | `kldload` (bootverbose) | ok: "VMXON on 4 CPUs", "attached, using backend x86-vmx" |
-| `kldload vmm` con nvmm caricato | rifiutato |
-| 100 cicli `kldload`/`kldunload` | 100/100, nessun messaggio d'errore. Ogni caricamento ricontrolla `CR4.VMXE` su tutte le CPU, quindi ogni giro verifica anche che lo scarico precedente abbia fatto VMXOFF ovunque |
-| a fine prova | nessun modulo caricato |
+| `kldload vmm` with nvmm loaded | refused |
+| 100 `kldload`/`kldunload` cycles | 100/100, no error messages. Each load rechecks `CR4.VMXE` on all CPUs, so every round also verifies that the previous unload did VMXOFF everywhere |
+| at the end of the test | no module loaded |
 
-Non provato: sospensione S3 (macchina senza schermo) e i rami d'errore
-(VMXE occupato, VMXON fallito), che su questo hardware non si presentano.
+Not tested: S3 suspend (machine without a display) and the error branches
+(VMXE busy, VMXON failed), which do not occur on this hardware.
 
-## 10. Fase 3: macchine e vCPU (2026-11-25)
+## 10. Phase 3: machines and vCPUs (2026-11-25)
 
-Fatto (commit `0c603ed`…`d07c370`): vmspace con pmap EPT come bhyve,
-vettore IPI allocato al caricamento, contatori `hw.nvmm.*`,
-`nvmm_x86.c` su FreeBSD, backend VMX per macchine e vCPU (VMCS con
-VMCLEAR remoto, MSR bitmap e lista MSR guest, VPID con mutex spin perché
-preso nella sezione critica della VMCS, setstate/getstate, configure
-CPUID/TPR/XCR0, iniezione eventi, suspend/resume per vCPU), ioctl aperti
-tranne memoria e `vcpu_run`, `tools/nvmmtest`.
+Done (commits `0c603ed`…`d07c370`): vmspace with EPT pmap like bhyve, IPI
+vector allocated at load, `hw.nvmm.*` counters, `nvmm_x86.c` on FreeBSD, VMX
+backend for machines and vCPUs (VMCS with remote VMCLEAR, MSR bitmap and
+guest MSR list, VPID with a spin mutex because it is taken in the VMCS
+critical section, setstate/getstate, configure CPUID/TPR/XCR0, event
+injection, per-vCPU suspend/resume), ioctls open except memory and
+`vcpu_run`, `tools/nvmmtest`.
 
-Bug NetBSD/DragonFly trovati in questa fase (da segnalare):
-- stato di RESET con `fx_mxcsr_mask` a 0: setstate fa `mxcsr &= mask` e
-  una vCPU nuova parte con MXCSR 0 invece di 0x1F80 (QEMU lo nasconde
-  passando sempre la sua maschera);
-- `vmx_vcpu_create`/`vmx_vcpu_destroy` liberano la cpudata con
-  `sizeof(*cpudata)`, mentre è allocata con l'area XSAVE in coda.
+NetBSD/DragonFly bugs found in this phase (to report):
+- RESET state with `fx_mxcsr_mask` at 0: setstate does `mxcsr &= mask` and
+  a new vCPU starts with MXCSR 0 instead of 0x1F80 (QEMU hides it by always
+  passing its mask);
+- `vmx_vcpu_create`/`vmx_vcpu_destroy` free the cpudata with
+  `sizeof(*cpudata)`, whereas it is allocated with the XSAVE area at the
+  tail.
 
-Sulla macchina di test (i5-4440), `nvmmtest` 3 giri di fila, tutti OK:
+On the test machine (i5-4440), `nvmmtest` 3 rounds in a row, all OK:
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
-| 128 macchine, la 129ª `ENOBUFS`, distruzione doppia rifiutata | ok |
-| 256 vCPU in una macchina, oltre il limite e doppione rifiutati | ok |
-| stato di RESET (RIP, CS, CR0, CR4 senza VMXE, DR7, FPU, MXCSR) | ok |
-| setstate/getstate a 64 bit (GPR, segmenti, CR, DR, MSR, FPU) | ok |
-| configure CPUID/TPR/XCR0 validi e non validi, iniezione #GP | ok |
+| 128 machines, the 129th `ENOBUFS`, double destroy refused | ok |
+| 256 vCPUs in one machine, beyond the limit and duplicate refused | ok |
+| RESET state (RIP, CS, CR0, CR4 without VMXE, DR7, FPU, MXCSR) | ok |
+| 64-bit setstate/getstate (GPR, segments, CR, DR, MSR, FPU) | ok |
+| configure CPUID/TPR/XCR0 valid and invalid, #GP injection | ok |
 | `VCPU_RUN`, `GPA_MAP`, `HVA_MAP` → `ENOSYS` | ok |
-| figlio con 4 macchine × 4 vCPU che esce senza distruggere | ok: nel figlio `kpages 68` (4 VMXON + 16 vCPU × 4 pagine), dopo l'uscita di nuovo 4 |
-| contatori `hw.nvmm.*` dopo ogni passo, `kldunload` finale | tornati ai valori iniziali, scarico pulito |
+| child with 4 machines × 4 vCPUs exiting without destroying | ok: in the child `kpages 68` (4 VMXON + 16 vCPUs × 4 pages), after exit back to 4 |
+| `hw.nvmm.*` counters after each step, final `kldunload` | back to initial values, clean unload |
 
-## 11. Fase 4: memoria guest (2026-11-25)
+## 11. Phase 4: guest memory (2026-11-25)
 
-Fatto (commit `11caaa9`, `6405318`, `86e59a9`): fault come bhyve
-(`pmap_emulate_accessed_dirty()` e poi `vm_fault()` sul vmspace EPT),
-ioctl `hva_map/unmap` e `gpa_map/unmap` aperti (resta `ENOSYS` solo
-`vcpu_run`), ioctl di prova `NVMM_IOC_DEBUG_GPA` solo con
-`make -DNVMM_DEBUG` (`hw.nvmm.debug` = 1), prove di memoria in
-`nvmmtest`.
+Done (commits `11caaa9`, `6405318`, `86e59a9`): faults like bhyve
+(`pmap_emulate_accessed_dirty()` and then `vm_fault()` on the EPT vmspace),
+`hva_map/unmap` and `gpa_map/unmap` ioctls open (only `vcpu_run` remains
+`ENOSYS`), test ioctl `NVMM_IOC_DEBUG_GPA` only with `make -DNVMM_DEBUG`
+(`hw.nvmm.debug` = 1), memory tests in `nvmmtest`.
 
-Sulla macchina di test (i5-4440): build di debug 3 giri, build normale 1
-giro, tutti OK, scarico pulito.
+On the test machine (i5-4440): debug build 3 rounds, normal build 1 round,
+all OK, clean unload.
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
-| errori di `hva_map` (sovrapposizione, non allineato) e `gpa_map` (hva non mappato, oltre `max_ram`, non allineato, prot non valida) | ok |
-| host scrive → guest legge, anche dall'alias in sola lettura | ok |
-| guest scrive → host legge | ok |
-| pagina mai toccata letta dal guest: tutta a zero | ok |
-| scrittura sull'alias in sola lettura e lettura di gpa non mappato → `EFAULT` | ok |
-| dopo `gpa_unmap` la lettura fallisce, l'alias resta valido | ok |
-| `hva_unmap` doppio → `ENOENT` | ok |
-| macchina distrutta con la memoria mappata: l'host la usa fino al `munmap` | ok |
-| figlio che esce con 4 macchine, 16 vCPU e memoria scritta | ok (`vmobjs 8` nel figlio, 0 dopo) |
-| contatori a fine giro, build normale senza l'ioctl di prova | ok |
+| `hva_map` errors (overlap, unaligned) and `gpa_map` errors (unmapped hva, beyond `max_ram`, unaligned, invalid prot) | ok |
+| host writes → guest reads, also from the read-only alias | ok |
+| guest writes → host reads | ok |
+| never-touched page read by the guest: all zeroes | ok |
+| write to the read-only alias and read of unmapped gpa → `EFAULT` | ok |
+| after `gpa_unmap` the read fails, the alias stays valid | ok |
+| double `hva_unmap` → `ENOENT` | ok |
+| machine destroyed with memory mapped: the host keeps using it until `munmap` | ok |
+| child exiting with 4 machines, 16 vCPUs and written memory | ok (`vmobjs 8` in the child, 0 after) |
+| counters at the end of the round, normal build without the test ioctl | ok |
 
-Non provato: emulazione dei bit A/D (Haswell li ha), invalidazioni EPT con
-una vCPU in esecuzione (fase 5).
+Not tested: A/D bit emulation (Haswell has them), EPT invalidations with a
+running vCPU (phase 5).
 
-## 12. Fase 5 (in corso)
+## 12. Phase 5 (in progress)
 
-### 5a: assembly, ciclo, HLT, I/O, EPT violation, interrupt, NMI (2026-11-25)
+### 5a: assembly, loop, HLT, I/O, EPT violation, interrupt, NMI (2026-11-25)
 
-Commit `1edfa41`, `3f66521`, `6594a84`, `8ff5764`. Primo giro: nessun
-panic, ma il guest non partiva (uscita 48, EPT violation, che avevo messo
-nel 5b: con memoria paginabile serve dalla prima istruzione). Corretto.
+Commits `1edfa41`, `3f66521`, `6594a84`, `8ff5764`. First round: no panic,
+but the guest did not start (exit 48, EPT violation, which I had put in 5b:
+with pageable memory it is needed from the first instruction). Fixed.
 
-Sulla macchina di test, micro-guest in real mode (`nvmmtest run`) e poi
-`nvmmtest` completo, OK:
+On the test machine, real-mode micro-guest (`nvmmtest run`) and then full
+`nvmmtest`, OK:
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
-| `out 0x80,ax` due volte, valori 0x1234 e 0x1235, `npc` giusto | ok |
-| `sti; hlt` → uscita HALTED | ok |
-| interrupt 0x20 iniettato: handler `out 0x81,al` (0x55), `iret`, di nuovo HALTED | ok |
-| 100000 uscite HLT fino a userland | ok, 3,35 µs l'una (ioctl, entry/exit, FPU) |
-| vCPU spostata su tutte e 4 le CPU (VMCLEAR remoto, campi host per CPU) | ok |
-| contatori e `kldunload` a fine prova | ok |
+| `out 0x80,ax` twice, values 0x1234 and 0x1235, correct `npc` | ok |
+| `sti; hlt` → HALTED exit | ok |
+| interrupt 0x20 injected: handler `out 0x81,al` (0x55), `iret`, HALTED again | ok |
+| 100000 HLT exits to userland | ok, 3.35 µs each (ioctl, entry/exit, FPU) |
+| vCPU moved across all 4 CPUs (remote VMCLEAR, per-CPU host fields) | ok |
+| counters and `kldunload` at the end of the test | ok |
 
-### 5b: MMIO e protocollo EPT con la vCPU in esecuzione (2026-11-25)
+### 5b: MMIO and EPT protocol with the vCPU running (2026-11-25)
 
-Nessun cambio nel kernel; prova `b90a290`. OK sulla macchina di test:
+No kernel changes; test `b90a290`. OK on the test machine:
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
-| scrittura a gpa non mappato 0x5000 → uscita MEMORY, `prot` WRITE, RIP sull'istruzione | ok |
-| guest che legge in un ciclo stretto gpa 0x3000 mentre un altro thread la rimappa 1000 volte su pagine con contenuti diversi | ok: ogni valore nuovo visto dal guest (circa 1 ms a giro, è il passo di attesa del test), nessuna traduzione EPT rimasta vecchia |
+| write to unmapped gpa 0x5000 → MEMORY exit, `prot` WRITE, RIP on the instruction | ok |
+| guest tightly looping on gpa 0x3000 while another thread remaps it 1000 times onto pages with different contents | ok: every new value seen by the guest (about 1 ms per round, the test's wait step), no stale EPT translation left |
 
 ### 5c: CPUID, MSR, CR, XSETBV, MONITOR/MWAIT (2026-11-25)
 
-Commit `68921a2`, `28434a5`, `f0fb381`. OK sulla macchina di test:
+Commits `68921a2`, `28434a5`, `f0fb381`. OK on the test machine:
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
-| CPUID 0: vendor dell'host, foglia massima limitata | ok (`GenuineIntel`, 0xD) |
-| CPUID 0x40000000: firma `___ NVMM ___` | ok |
-| CPUID 1: VMX nascosto, bit hypervisor acceso, APIC ID = vCPU | ok |
-| CPUID 6 configurata con `exit`: uscita CPUID, risposta di userland | ok |
-| RDMSR 0x1B (APIC base): uscita RDMSR, risposta di userland | ok |
-| RDMSR PAT nel kernel: valore di reset del guest | ok |
-| scrittura di CR0 (CD/NW tolti) gestita nel kernel | ok |
+| CPUID 0: host vendor, limited maximum leaf | ok (`GenuineIntel`, 0xD) |
+| CPUID 0x40000000: signature `___ NVMM ___` | ok |
+| CPUID 1: VMX hidden, hypervisor bit set, APIC ID = vCPU | ok |
+| CPUID 6 configured with `exit`: CPUID exit, answer from userland | ok |
+| RDMSR 0x1B (APIC base): RDMSR exit, answer from userland | ok |
+| RDMSR PAT in the kernel: guest reset value | ok |
+| CR0 write (CD/NW cleared) handled in the kernel | ok |
 
-### 5d: FPU, registri di debug, TSC (2026-11-25)
+### 5d: FPU, debug registers, TSC (2026-11-25)
 
-Nessun cambio nel kernel (la commutazione era già nel ciclo del 5a); prove
-`9215dca`, `423e5f8` (il primo giro è andato in segfault in userland: la
-mia asm del test teneva un puntatore in R10, che la syscall di FreeBSD può
-cambiare). OK sulla macchina di test:
+No kernel changes (switching was already in the 5a loop); tests `9215dca`,
+`423e5f8` (the first round segfaulted in userland: my test asm kept a
+pointer in R10, which the FreeBSD syscall may change). OK on the test
+machine:
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
-| host con XMM0/YMM1 (AVX) caricati intorno a 1000 `VCPU_RUN` mentre il guest usa XMM0 | ok: registri host intatti in tutti i giri |
-| XMM0 del guest dopo 1000 uscite con l'host che usa SSE/AVX | ok: valore del guest conservato |
-| TSC del guest impostato a 1000 da userland | ok: ~11 milioni di cicli dopo ~3,6 ms di esecuzione |
+| host with XMM0/YMM1 (AVX) loaded around 1000 `VCPU_RUN`s while the guest uses XMM0 | ok: host registers intact in all rounds |
+| guest XMM0 after 1000 exits with the host using SSE/AVX | ok: guest value preserved |
+| guest TSC set to 1000 from userland | ok: ~11 million cycles after ~3.6 ms of execution |
 
-### 5e: segnali, `comm->stop`, prelazione (2026-11-25)
+### 5e: signals, `comm->stop`, preemption (2026-11-25)
 
-Nessun cambio nel kernel; prova `a3305a0`. Guest in ciclo infinito
-(`jmp $`), OK sulla macchina di test:
+No kernel changes; test `a3305a0`. Guest in an infinite loop (`jmp $`), OK
+on the test machine:
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
-| `SIGUSR1` al thread della vCPU | ok: in userland dopo 0,1 ms |
-| `comm->stop` | ok: uscita STOPPED dopo 0,6–0,7 ms, flag azzerato dal kernel |
-| 8 vCPU in ciclo infinito su 4 CPU per 2 s | ok: ognuna torna in userland ≥ 20 volte; un thread host con `usleep(10 ms)` ritardato al massimo 5–39 ms |
-| `SIGKILL` a un processo con una vCPU in ciclo infinito | ok: morto in 0,15 ms, tutto liberato |
+| `SIGUSR1` to the vCPU thread | ok: in userland after 0.1 ms |
+| `comm->stop` | ok: STOPPED exit after 0.6–0.7 ms, flag cleared by the kernel |
+| 8 vCPUs in an infinite loop on 4 CPUs for 2 s | ok: each returns to userland ≥ 20 times; a host thread with `usleep(10 ms)` delayed by at most 5–39 ms |
+| `SIGKILL` to a process with a vCPU in an infinite loop | ok: dead in 0.15 ms, everything freed |
 
-**Fase 5 chiusa.** `vcpu_run` completo sull'i5-4440: entry/exit,
-HLT/I/O/EPT/MMIO, interrupt iniettati e NMI, CPUID con maschere, MSR, CR,
-XSETBV, FPU isolata dall'host, TSC del guest, invalidazioni EPT con la
-vCPU in esecuzione, segnali, stop, prelazione, kill. L'avvio di un kernel
-Linux si fa nella fase 7 con QEMU (decisione P5-3).
+**Phase 5 closed.** Full `vcpu_run` on the i5-4440: entry/exit,
+HLT/I/O/EPT/MMIO, injected interrupts and NMI, CPUID with masks, MSR, CR,
+XSETBV, FPU isolated from the host, guest TSC, EPT invalidations with the
+vCPU running, signals, stop, preemption, kill. Booting a Linux kernel is
+done in phase 7 with QEMU (decision P5-3).
 
-## 13. Fase 6: libnvmm, nvmmctl, test di NetBSD (2026-11-25)
+## 13. Phase 6: libnvmm, nvmmctl, NetBSD tests (2026-11-25)
 
-Fatto (commit `1bc965f`…`dd12324`): libnvmm, nvmmctl(8) e i test ATF di
-NetBSD su FreeBSD, installati nei percorsi del sistema base (P6-1) con
-`make && make install` dalla radice del repo.
+Done (commits `1bc965f`…`dd12324`): libnvmm, nvmmctl(8) and NetBSD's ATF
+tests on FreeBSD, installed in the base-system paths (P6-1) with
+`make && make install` from the repo root.
 
-Differenze da NetBSD trovate provando sulla macchina:
-- libnvmm apre `/dev/nvmm` `O_RDWR`: FreeBSD (`vm_mmap_cdev()`) rifiuta la
-  mappatura condivisa scrivibile delle comm page su un descrittore in sola
-  lettura, NetBSD la permette (`EACCES` da `nvmm_vcpu_create`);
-- `humanize_number()` di FreeBSD non accetta un suffisso `NULL`;
-- FreeBSD non ha `snprintb(3)`: una versione minima in nvmmctl;
-- `install(1)` non crea `/usr/include/dev/nvmm` e `/usr/tests/lib/libnvmm`,
-  che non sono nell'mtree di base: li creano i Makefile;
-- `kyua test`/`report` vogliono lo schema in `/usr/share/kyua/store`, che
-  in pkgbase sta in `FreeBSD-tests` (non installato sulla macchina): i test
-  ATF girano con `kyua debug`, che dà lo stesso esito senza database.
+Differences from NetBSD found while testing on the machine:
+- libnvmm opens `/dev/nvmm` `O_RDWR`: FreeBSD (`vm_mmap_cdev()`) refuses
+  the shared writable mapping of the comm pages on a read-only descriptor,
+  NetBSD allows it (`EACCES` from `nvmm_vcpu_create`);
+- FreeBSD's `humanize_number()` does not accept a `NULL` suffix;
+- FreeBSD has no `snprintb(3)`: a minimal version in nvmmctl;
+- `install(1)` does not create `/usr/include/dev/nvmm` and
+  `/usr/tests/lib/libnvmm`, which are not in the base mtree: the Makefiles
+  create them;
+- `kyua test`/`report` want the schema in `/usr/share/kyua/store`, which in
+  pkgbase lives in `FreeBSD-tests` (not installed on the machine): the ATF
+  tests run with `kyua debug`, which gives the same outcome without a
+  database.
 
-Sulla macchina di test (i5-4440):
+On the test machine (i5-4440):
 
-| Prova | Risultato |
+| Test | Result |
 |---|---|
-| `nvmmctl identify` | ok: API 2, 128 macchine, 256 vCPU, 128G, conf vCPU `<CPUID,TPR>`, FPU `<x87,SSE,AVX>` |
-| `nvmmctl list` | ok (vuota) |
-| `kyua debug t_io_assist:io_assist` (NetBSD) | **passed**: 12/12 (IN/OUT byte/word/dword, INS/OUTS con REP) |
-| `kyua debug t_mem_assist:mem_assist` (NetBSD) | **passed**: emulatore MMIO 64 e 16 bit (incl. disp16, XCHG) |
-| contatori e `kldunload` | ok |
+| `nvmmctl identify` | ok: API 2, 128 machines, 256 vCPUs, 128G, vCPU conf `<CPUID,TPR>`, FPU `<x87,SSE,AVX>` |
+| `nvmmctl list` | ok (empty) |
+| `kyua debug t_io_assist:io_assist` (NetBSD) | **passed**: 12/12 (IN/OUT byte/word/dword, INS/OUTS with REP) |
+| `kyua debug t_mem_assist:mem_assist` (NetBSD) | **passed**: MMIO emulator 64 and 16 bit (incl. disp16, XCHG) |
+| counters and `kldunload` | ok |
 
-## 14. Fase 7: QEMU (in corso, 2026-11-25)
+## 14. Phase 7: QEMU (in progress, 2026-11-25)
 
-QEMU 11.1.2 (la versione del port) compilato sulla macchina di test con le
-patch del port più `ports/emulators/qemu/files/patch-meson.build`:
-`-accel nvmm` disponibile, linkato a `/usr/lib/libnvmm.so.0`.
-Prova: `tools/guestboot/guestboot.sh` (avvio senza display, tempo fino al
-`login:` sulla seriale).
+QEMU 11.1.2 (the port's version) built on the test machine with the port's
+patches plus `ports/emulators/qemu/files/patch-meson.build`: `-accel nvmm`
+available, linked to `/usr/lib/libnvmm.so.0`. Test: `tools/guestboot/guestboot.sh`
+(display-less boot, time until `login:` on the serial console).
 
-### Bug trovati con i guest veri
+### Bugs found with real guests
 
-Alpine si fermava al boot (CD non trovato, poi errori d'integrità di
-`apk`). Trovati e corretti, in ordine:
+Alpine stopped at boot (CD not found, then `apk` integrity errors). Found
+and fixed, in order:
 
-| Commit | Bug | Effetto |
+| Commit | Bug | Effect |
 |---|---|---|
-| `f56162b` | offset del TSC ricalcolato a ogni cambio di CPU fisica (codice NetBSD): perso il tempo fuori dal guest | TSC del guest ~17% lento rispetto a HPET, timeout del guest sbagliati |
-| `c3bd223` | offset del TSC non fissato alla creazione della vCPU | vCPU sfasate (ore) tra loro |
-| `e19a84f` | setstate segnava validi tutti i componenti XSAVE; getstate restituiva aree x87/SSE vecchie (stesso codice in NetBSD e DragonFly) | registri del guest con valori vecchi dopo un setstate di QEMU |
-| `489d0a6` | **stato del guest salvato con FXSAVE e ripristinato con XRSTOR**: il flag di `fpu_area_save()` di NetBSD (formato a 32 bit) letto come "niente XSAVE" | metà alte dei registri AVX azzerate a ogni uscita: decompressione e hash corrotti nel guest |
+| `f56162b` | TSC offset recomputed on every physical CPU change (NetBSD code): time spent outside the guest lost | guest TSC ~17% slow relative to HPET, wrong guest timeouts |
+| `c3bd223` | TSC offset not fixed at vCPU creation | vCPUs out of phase (hours) with each other |
+| `e19a84f` | setstate marked all XSAVE components valid; getstate returned stale x87/SSE areas (same code in NetBSD and DragonFly) | guest registers with old values after a QEMU setstate |
+| `489d0a6` | **guest state saved with FXSAVE and restored with XRSTOR**: NetBSD's `fpu_area_save()` flag (32-bit format) read as "no XSAVE" | upper halves of AVX registers zeroed on every exit: decompression and hashes corrupted in the guest |
 
-Escluso con i contatori `hw.nvmm.evt_*` (`0212170`): interrupt persi.
-Prova mirata nuova: `nvmmtest avx` (YMM a 256 bit attraverso 1000 uscite,
-con e senza AVX nell'host): prima corrotto, ora intatto.
+Ruled out with the `hw.nvmm.evt_*` counters (`0212170`): lost interrupts.
+New targeted test: `nvmmtest avx` (256-bit YMM across 1000 exits, with and
+without AVX in the host): before corrupted, now intact.
 
-### Risultati
+### Results
 
 | Guest | NVMM | TCG |
 |---|---|---|
-| Alpine 3.24.4 virt, ISO, 2 vCPU, fino al login | **10 s** | 38 s |
-| Alpine, kernel estratto, CD IDE o virtio, 1–2 vCPU | 4 s | 35 s |
+| Alpine 3.24.4 virt, ISO, 2 vCPUs, up to login | **10 s** | 38 s |
+| Alpine, extracted kernel, IDE or virtio CD, 1–2 vCPUs | 4 s | 35 s |
 
-Da fare: FreeBSD 15.1 come guest (l'immagine ufficiale non usa la seriale,
-serve un altro modo di verificare l'avvio), warp del TSC tra vCPU (~0,8 s,
-Linux lo tollera passando a HPET), port `emulators/qemu` per il repo
-FreedomNAS.
+To do: FreeBSD 15.1 as a guest (the official image does not use the serial
+console, another way to verify boot is needed), TSC warp between vCPUs
+(~0.8 s, Linux tolerates it by switching to HPET), `emulators/qemu` port
+for the FreedomNAS repo.
 
 ---
 
-## 15. Porting AMD SVM: piano (2026-11-26, decisioni S1 A, S2 A, S3 A)
+## 15. AMD SVM porting: plan (2026-11-26, decisions S1 A, S2 A, S3 A)
 
-Il port copre solo Intel VMX: su un processore AMD `nvmm.ko` si rifiuta di
-caricarsi, quindi non è pronto per uscire. Questo è il piano per il backend
-AMD, `nvmm_x86_svm.c`, sulla stessa strada di VMX (decisione **D1**: codice
-NetBSD, strato `os_*` di DragonFly).
+The port only covers Intel VMX: on an AMD processor `nvmm.ko` refuses to
+load, so it is not ready to ship. This is the plan for the AMD backend,
+`nvmm_x86_svm.c`, along the same path as VMX (decision **D1**: NetBSD code,
+DragonFly's `os_*` layer).
 
-### 15.1 Cosa c'è già
+### 15.1 What is already there
 
-Tutto il codice comune è fatto e provato su Intel, e serve così com'è anche
-ad AMD: frontend `nvmm.c`, `nvmm_freebsd.c` (device, memoria guest, comm
-page, IPI, S3), `nvmm_x86.c` (CPUID, MSR, stato), libnvmm, nvmmctl, i test,
-le due patch di QEMU. Lo strato `os_*` ha già le allocazioni che servono a
-SVM: `os_pa_zalloc` (VMCB, una pagina), `os_contigpa_zalloc` (IOPM, 3 pagine
-contigue; MSRPM, 2 pagine contigue), `os_vmspace_pdirpa`. `nvmm.c` elenca già
-`nvmm_x86_svm` in `nvmm_impl_list`, oggi escluso con `#if !defined(__FreeBSD__)`.
+All the common code is done and tested on Intel, and serves AMD as-is:
+frontend `nvmm.c`, `nvmm_freebsd.c` (device, guest memory, comm page, IPI,
+S3), `nvmm_x86.c` (CPUID, MSR, state), libnvmm, nvmmctl, the tests, the two
+QEMU patches. The `os_*` layer already has the allocations SVM needs:
+`os_pa_zalloc` (VMCB, one page), `os_contigpa_zalloc` (IOPM, 3 contiguous
+pages; MSRPM, 2 contiguous pages), `os_vmspace_pdirpa`. `nvmm.c` already
+lists `nvmm_x86_svm` in `nvmm_impl_list`, currently excluded with
+`#if !defined(__FreeBSD__)`.
 
-Il backend SVM di DragonFly usa lo stesso strato `os_*` (circa 45 chiamate
-diverse, tutte già implementate per VMX): resta il riferimento per la
-traduzione, come per VMX.
+DragonFly's SVM backend uses the same `os_*` layer (about 45 distinct
+calls, all already implemented for VMX): it remains the reference for the
+translation, as for VMX.
 
-### 15.2 Cosa cambia rispetto a VMX
+### 15.2 What changes compared with VMX
 
 | | NetBSD | FreeBSD 15.1 |
 |---|---|---|
-| accendere SVM | `EFER.SVME` + `MSR_VM_HSAVE_PA` per CPU con `xc_broadcast` | uguale, con `smp_rendezvous` come per VMXON; host save area di una pagina per CPU (bhyve: `hsave[]`) |
-| rifiuto se c'è già un altro hypervisor | — | `EFER.SVME` già acceso su una CPU → rifiuto, come **F2-2** con `CR4.VMXE`. Il caso inverso (vmm.ko dopo nvmm.ko) è già coperto da **D3** |
-| SVM spento dal BIOS | `MSR_VM_CR.SVMDIS` → rifiuto | uguale (`MSR_VM_CR`, `VM_CR_SVMDIS` in `specialreg.h`) |
-| spazio guest | `pmap_npt_transform` (pmap patchato) | `pmap_pinit_type(pmap, PT_RVI, flags)`, come `svm_npt_init` di bhyve. I bit A/D esistono sempre nelle tabelle NPT: niente `PMAP_EMULATE_AD_BITS` |
-| invalidazione TLB guest | `mach_htlb_gen` + `gtlb_want_flush` | per FreeBSD `PT_RVI` è un pmap guest come `PT_EPT` (`pmap_type_guest`): stesso protocollo `pm_active` + SMR + `pm_eptgen` di `vmx_pmap_activate`. Quando la generazione vista da questa CPU è vecchia: `tlb_ctrl` = flush dell'ASID (o di tutto, senza FlushByAsid) invece di `INVEPT` |
-| ASID | bitmap globale, un ASID per vCPU, uno condiviso quando finiscono | vedi **S2** |
-| host state | `VMSAVE`/`VMLOAD` + MSR salvati a mano | uguale; PTI non c'è sugli AMD (FreeBSD lo accende solo dove serve) |
+| enabling SVM | `EFER.SVME` + `MSR_VM_HSAVE_PA` per CPU with `xc_broadcast` | same, with `smp_rendezvous` as for VMXON; one-page host save area per CPU (bhyve: `hsave[]`) |
+| refusal if another hypervisor is present | — | `EFER.SVME` already set on a CPU → refusal, like **F2-2** with `CR4.VMXE`. The opposite case (vmm.ko after nvmm.ko) is already covered by **D3** |
+| SVM disabled by the BIOS | `MSR_VM_CR.SVMDIS` → refusal | same (`MSR_VM_CR`, `VM_CR_SVMDIS` in `specialreg.h`) |
+| guest space | `pmap_npt_transform` (patched pmap) | `pmap_pinit_type(pmap, PT_RVI, flags)`, like bhyve's `svm_npt_init`. A/D bits always exist in NPT tables: no `PMAP_EMULATE_AD_BITS` |
+| guest TLB invalidation | `mach_htlb_gen` + `gtlb_want_flush` | in FreeBSD `PT_RVI` is a guest pmap like `PT_EPT` (`pmap_type_guest`): same `pm_active` + SMR + `pm_eptgen` protocol as `vmx_pmap_activate`. When the generation seen by this CPU is old: `tlb_ctrl` = flush of the ASID (or of everything, without FlushByAsid) instead of `INVEPT` |
+| ASID | global bitmap, one ASID per vCPU, one shared when they run out | see **S2** |
+| host state | `VMSAVE`/`VMLOAD` + manually saved MSRs | same; no PTI on AMD (FreeBSD enables it only where needed) |
 
-### 15.3 Correzioni del port Intel da rifare in SVM
+### 15.3 Fixes from the Intel port to redo in SVM
 
-Alcuni bug trovati su Intel erano nel file VMX e quindi vanno rifatti (o
-verificati) nel file SVM; gli altri erano in `nvmm_x86.c` e valgono già:
+Some bugs found on Intel were in the VMX file and so must be redone (or
+verified) in the SVM file; the others were in `nvmm_x86.c` and already
+apply:
 
-| Commit | Bug | Dove |
+| Commit | Bug | Where |
 |---|---|---|
-| ce7bf09 | MXCSR di RESET a 0 | `nvmm_x86.c`: vale già |
-| 68921a2 | nomi delle feature CPUID | `nvmm_x86.c`: vale già |
-| 489d0a6 | FPU guest salvata con FXSAVE: metà alta degli YMM persa | VMX → **da rifare** (`fpu_area_save(…, bool)` di NetBSD vuol dire "formato 32 bit") |
-| e19a84f | `XSTATE_BV` stantio in setstate/getstate | VMX → **da rifare** |
-| f56162b, c3bd223 | offset TSC fisso, TSC iniziale alla creazione | VMX → **da rifare** con `vmcb->ctrl.tsc_offset` |
-| 0212170 | contatori `hw.nvmm.evt_*` | VMX → da aggiungere |
+| ce7bf09 | RESET MXCSR at 0 | `nvmm_x86.c`: already applies |
+| 68921a2 | CPUID feature names | `nvmm_x86.c`: already applies |
+| 489d0a6 | guest FPU saved with FXSAVE: upper half of YMM lost | VMX → **to redo** (NetBSD's `fpu_area_save(…, bool)` means "32-bit format") |
+| e19a84f | stale `XSTATE_BV` in setstate/getstate | VMX → **to redo** |
+| f56162b, c3bd223 | fixed TSC offset, initial TSC at creation | VMX → **to redo** with `vmcb->ctrl.tsc_offset` |
+| 0212170 | `hw.nvmm.evt_*` counters | VMX → to add |
 
-### 15.4 Fasi
+### 15.4 Phases
 
-Come per Intel: ogni fase si prova sull'hardware vero prima della successiva
-(niente VM annidate). Macchina AMD: l'all-in-one ASUS M241DA (Ryzen 7 3700U,
-Zen+, famiglia 17h) con FreeBSD 15.1, collegata alla porta `fnas_lan1` della
-macchina di test (bridge `fnas_bridge1`).
+As for Intel: each phase is tested on real hardware before the next (no
+nested VMs). AMD machine: the ASUS M241DA all-in-one (Ryzen 7 3700U, Zen+,
+family 17h) with FreeBSD 15.1, connected to the `fnas_lan1` port of the test
+machine (bridge `fnas_bridge1`).
 
-| Fase | Contenuto | Prova |
+| Phase | Content | Test |
 |---|---|---|
-| A1 | `svm_ident` (AMD, SVM, revisione 1, NP, NRIPS, `VM_CR.SVMDIS`), `svm_init`/`svm_fini`: EFER.SVME + HSAVE per CPU, rifiuto con EFER.SVME già acceso, S3 come **F2-3**, `nvmm_x86_svm` nella lista e nel Makefile | §8 come per Intel: carico/scarico 100 volte, rifiuti, `nvmmctl identify` |
-| A2 | macchine e vCPU: VMCB, IOPM, MSRPM, ASID (**S2**), `svm_vcpu_init`, setstate/getstate con le correzioni di 15.3 | `nvmmtest` (macchine, vCPU, stato) |
-| A3 | memoria guest su pmap `PT_RVI`, NPF exit → `vm_fault`, protocollo `pm_eptgen` con flush per ASID | `nvmmtest` memoria, `NVMM_IOC_DEBUG_GPA` |
-| A4 | `nvmm_x86_svmfunc.S`, ciclo `vcpu_run` (GIF, interrupt, NMI), uscite I/O, MMIO, HLT, CPUID, MSR, CR, XSETBV, FPU, debug register, TSC, segnali e `comm->stop` | i micro-guest di `nvmmtest` (5a–5e), `nvmmtest avx` |
-| A5 | libnvmm e test ATF di NetBSD | `kyua debug` come in fase 6 |
-| A6 | QEMU con i guest veri | Alpine e Devuan con UEFI dal modulo VM di FreedomNAS |
-| A7 | pacchetto: lo stesso `freedomnas-nvmm` con i due backend, tag v0.2.0, `distinfo` | installazione dal repo `dev` sull'ASUS e sull'i5 |
+| A1 | `svm_ident` (AMD, SVM, revision 1, NP, NRIPS, `VM_CR.SVMDIS`), `svm_init`/`svm_fini`: EFER.SVME + HSAVE per CPU, refusal with EFER.SVME already set, S3 as **F2-3**, `nvmm_x86_svm` in the list and in the Makefile | §8 as for Intel: load/unload 100 times, refusals, `nvmmctl identify` |
+| A2 | machines and vCPUs: VMCB, IOPM, MSRPM, ASID (**S2**), `svm_vcpu_init`, setstate/getstate with the fixes from 15.3 | `nvmmtest` (machines, vCPUs, state) |
+| A3 | guest memory on `PT_RVI` pmap, NPF exit → `vm_fault`, `pm_eptgen` protocol with per-ASID flush | `nvmmtest` memory, `NVMM_IOC_DEBUG_GPA` |
+| A4 | `nvmm_x86_svmfunc.S`, `vcpu_run` loop (GIF, interrupts, NMI), I/O, MMIO, HLT, CPUID, MSR, CR, XSETBV, FPU, debug register, TSC exits, signals and `comm->stop` | `nvmmtest` micro-guests (5a–5e), `nvmmtest avx` |
+| A5 | libnvmm and NetBSD ATF tests | `kyua debug` as in phase 6 |
+| A6 | QEMU with real guests | Alpine and Devuan with UEFI from FreedomNAS's VM module |
+| A7 | package: the same `freedomnas-nvmm` with both backends, tag v0.2.0, `distinfo` | installation from the `dev` repo on the ASUS and on the i5 |
 
-**Avanzamento.** Il file `nvmm_x86_svm.c` è tradotto per intero (il modulo
-si compila solo completo), le prove seguono le fasi. 2026-11-26, ASUS
-M241DA, FreeBSD 15.1-p7: **A1 superata**. `nvmm: attached, using backend
-x86-svm`; `nvmmctl identify` dà 128 macchine, 256 vCPU, conf `CPUID`, FPU
-x87/SSE/AVX; `hw.nvmm.kpages` = 8 (le host save area); 100 cicli
-`kldload`/`kldunload` senza errori, `/dev/nvmm` sparisce allo scarico.
-Restano da provare per A1 i rifiuti (vmm.ko caricato, SVM spento dal BIOS)
-e S3. **A2 superata**: `nvmmtest base` (nuova modalità: macchine,
-vCPU, stato, configurazione, memoria, uscita senza destroy, niente guest
-eseguiti) OK; due prove corrette, valide anche per Intel: il TSC letto può
-essere più avanti di quello scritto (offset fisso, f56162b) e la
-configurazione TPR, che SVM non ha (come NetBSD), deve dare EINVAL quando
-la capability non la dichiara. **A3 superata** col modulo `-DNVMM_DEBUG`: dati
-host↔guest attraverso il pmap `PT_RVI`. **A4 superata**: `nvmmtest run` OK
-tre volte di seguito (100000 uscite HLT a 3,11 µs, 8 CPU a turno; 1000
-rimappature viste dal guest in esecuzione, protocollo `pm_eptgen` con flush
-per ASID; CPUID AuthenticAMD foglia 0xd; FPU/TSC; YMM intatti dopo 1000
-uscite; segnali, stop, preemption, kill). La prima esecuzione aveva trovato
-un difetto della prova, non del backend: il guest può leggere 0x3000 tra
-`gpa_unmap` e `gpa_map`, e l'uscita MEMORY che ne viene è corretta; ora si
-rilancia e si conta ("while unmapped"). **A5 superata**: i programmi dei test ATF di NetBSD,
-lanciati a mano dalla cartella di compilazione, `h_io_assist` 12/12 e
-`h_mem_assist` 23/23 (64 e 16 bit; su AMD l'emulatore MMIO usa i byte
-dell'istruzione dati dalle decode assist). **A6 superata con Alpine**
-3.24.4 (QEMU 11.1.2 del repo FreedomNAS, UEFI, 4 vCPU, `-cpu host`): login
-in 11 s, rete, `apk update`/`apk add gcc musl-dev xz` e `apk audit`
-puliti, AVX2 in 4 processi paralleli, 3×200 MB xz con sha256 identici,
-clocksource `tsc`, nessun oops. Due difetti trovati e corretti, entrambi
-anche del backend Intel (da riverificare sull'i5):
+**Progress.** The `nvmm_x86_svm.c` file is fully translated (the module only
+compiles complete), tests follow the phases. 2026-11-26, ASUS M241DA,
+FreeBSD 15.1-p7: **A1 passed**. `nvmm: attached, using backend x86-svm`;
+`nvmmctl identify` gives 128 machines, 256 vCPUs, conf `CPUID`, FPU
+x87/SSE/AVX; `hw.nvmm.kpages` = 8 (the host save areas); 100
+`kldload`/`kldunload` cycles without errors, `/dev/nvmm` disappears on
+unload. Still to test for A1: the refusals (vmm.ko loaded, SVM disabled by
+the BIOS) and S3. **A2 passed**: `nvmmtest base` (new mode: machines,
+vCPUs, state, configuration, memory, exit without destroy, no guests run)
+OK; two tests corrected, valid for Intel too: the TSC read can be ahead of
+the one written (fixed offset, f56162b) and the TPR configuration, which SVM
+does not have (as in NetBSD), must give EINVAL when the capability does not
+declare it. **A3 passed** with the `-DNVMM_DEBUG` module: host↔guest data
+through the `PT_RVI` pmap. **A4 passed**: `nvmmtest run` OK three times in a
+row (100000 HLT exits at 3.11 µs, 8 CPUs in turn; 1000 remaps seen by the
+running guest, `pm_eptgen` protocol with per-ASID flush; CPUID AuthenticAMD
+leaf 0xd; FPU/TSC; YMM intact after 1000 exits; signals, stop, preemption,
+kill). The first run had found a defect in the test, not in the backend: the
+guest can read 0x3000 between `gpa_unmap` and `gpa_map`, and the resulting
+MEMORY exit is correct; now it retries and counts ("while unmapped"). **A5
+passed**: the programs of NetBSD's ATF tests, run by hand from the build
+folder, `h_io_assist` 12/12 and `h_mem_assist` 23/23 (64 and 16 bit; on AMD
+the MMIO emulator uses the instruction bytes provided by the decode
+assists). **A6 passed with Alpine** 3.24.4 (QEMU 11.1.2 from the FreedomNAS
+repo, UEFI, 4 vCPUs, `-cpu host`): login in 11 s, network, `apk update`/`apk
+add gcc musl-dev xz` and `apk audit` clean, AVX2 in 4 parallel processes,
+3×200 MB xz with identical sha256, clocksource `tsc`, no oops. Two defects
+found and fixed, both also in the Intel backend (to re-verify on the i5):
 
-- CPUID 0xD.1 EBX = 0 con XSAVEC visibile (come NetBSD): Linux trova
-  un'area XSAVE incoerente, spegne XSAVE e va in panic in
-  `fpstate_reset`. Ora c'è la dimensione compatta per lo XCR0 del guest.
-  L'i5-4440 non ha XSAVEC, per questo su Intel non si vedeva.
-- TSC sfasato di ~8 s tra le vCPU: QEMU resetta le AP a INIT e scrive
-  TSC = 0; OVMF le aveva già fatte girare, quindi non era una riscrittura
-  del valore letto e il TSC delle AP ripartiva da 0. Ora ogni macchina ha
-  un offset base preso alla creazione, le vCPU partono da quello e una
-  scrittura del valore di RESET le riporta lì (come `kvm_synchronize_tsc`).
+- CPUID 0xD.1 EBX = 0 with XSAVEC visible (as in NetBSD): Linux finds an
+  inconsistent XSAVE area, turns XSAVE off and panics in `fpstate_reset`.
+  There is now the compacted size for the guest's XCR0. The i5-4440 has no
+  XSAVEC, which is why it was not visible on Intel.
+- TSC out of phase by ~8 s between vCPUs: QEMU resets the APs at INIT and
+  writes TSC = 0; OVMF had already run them, so it was not a rewrite of the
+  value read and the APs' TSC restarted from 0. Now every machine has a base
+  offset taken at creation, vCPUs start from it and a write of the RESET
+  value brings them back there (like `kvm_synchronize_tsc`).
 
-Poi **Devuan Excalibur 6.1.1** minimal-live (Linux 6.12, UEFI con il kernel
-della ISO passato a OVMF, 4 vCPU): `apt-get update`/`install gcc libc6-dev
-xz-utils`, AVX2 ×4, 3×200 MB xz con sha256 identici, clocksource `tsc`,
-nessun warp né oops. **A6 superata.** Resta A7 (pacchetto con i due
-backend), dopo la riprova di VMX sull'i5.
+Then **Devuan Excalibur 6.1.1** minimal-live (Linux 6.12, UEFI with the ISO
+kernel passed to OVMF, 4 vCPUs): `apt-get update`/`install gcc libc6-dev
+xz-utils`, AVX2 ×4, 3×200 MB xz with identical sha256, clocksource `tsc`, no
+warp or oops. **A6 passed.** A7 remains (package with both backends), after
+re-testing VMX on the i5.
 
-### 15.5 Rischi
+### 15.5 Risks
 
-1. **TLB guest stantii.** Se il flush per ASID manca dopo un cambio di
-   `pm_eptgen`, il guest legge pagine già restituite all'host: corruzione
-   della memoria dell'host. È lo stesso rischio di EPT; le prove di A3
-   (5b su Intel) lo coprono.
-2. **GIF e NMI.** Con GIF spento l'host non riceve interrupt né NMI: un
-   errore nell'ordine `clgi`/`stgi` blocca la CPU in modo silenzioso.
-3. **MSR host.** `VMSAVE`/`VMLOAD` coprono FS/GS/KernelGS, STAR/LSTAR/CSTAR/
-   SFMASK, TR, LDTR; `TSC_AUX`, `PAT` (il guest ha il suo `g_pat` con NPT) e
-   `SPEC_CTRL` vanno controllati uno per uno contro FreeBSD.
-4. **Divergenze NetBSD/DragonFly nel file SVM**, come al §2 punto 11: da
-   confrontare prima di A2.
-5. **Una sola macchina AMD.** Zen+ ha FlushByAsid e DecodeAssist: i percorsi
-   senza (CPU più vecchie) restano non provati; lo diremo nella
-   documentazione.
+1. **Stale guest TLBs.** If the per-ASID flush is missing after a
+   `pm_eptgen` change, the guest reads pages already returned to the host:
+   host memory corruption. It is the same risk as EPT; the A3 tests (5b on
+   Intel) cover it.
+2. **GIF and NMI.** With GIF off the host receives neither interrupts nor
+   NMIs: a mistake in the `clgi`/`stgi` order silently hangs the CPU.
+3. **Host MSRs.** `VMSAVE`/`VMLOAD` cover FS/GS/KernelGS,
+   STAR/LSTAR/CSTAR/SFMASK, TR, LDTR; `TSC_AUX`, `PAT` (the guest has its
+   own `g_pat` with NPT) and `SPEC_CTRL` must be checked one by one against
+   FreeBSD.
+4. **NetBSD/DragonFly divergences in the SVM file**, as in §2 point 11: to
+   be compared before A2.
+5. **Only one AMD machine.** Zen+ has FlushByAsid and DecodeAssist: the
+   paths without them (older CPUs) remain untested; we will say so in the
+   documentation.
 
-### 15.6 Decisioni da prendere
+### 15.6 Decisions to take
 
-- **S1. Base del file.**
-  A) NetBSD `nvmm_x86_svm.c` tradotto con lo strato `os_*`, come VMX
-  (consigliato: stessa base e stesse correzioni dell'altro backend);
-  B) il file di DragonFly, già scritto con `os_*` (meno traduzione, ma base
-  diversa da VMX e meno aggiornato di NetBSD).
+- **S1. Base of the file.**
+  A) NetBSD `nvmm_x86_svm.c` translated with the `os_*` layer, like VMX
+  (recommended: same base and same fixes as the other backend);
+  B) DragonFly's file, already written with `os_*` (less translation, but a
+  different base from VMX and less up to date than NetBSD).
 - **S2. ASID.**
-  A) quelli di NetBSD: un ASID fisso per vCPU da una bitmap globale, uno
-  condiviso quando finiscono, più il controllo di `pm_eptgen` per CPU che
-  chiede il flush dell'ASID (consigliato: tocca meno codice NetBSD; Zen ha
-  32768 ASID);
-  B) quelli di bhyve: ASID per CPU con generazioni, riassegnati a ogni
-  cambio di CPU (niente limite, ma un'altra logica da scrivere e provare).
-- **S3. Ordine.**
-  A) fasi A1–A7 come sopra, una alla volta con prova sull'ASUS
-  (consigliato);
-  B) A1–A4 di seguito e prova solo con i micro-guest alla fine (più veloce,
-  ma un panic in A4 è più difficile da ricondurre alla causa).
+  A) NetBSD's: one fixed ASID per vCPU from a global bitmap, one shared when
+  they run out, plus the per-CPU `pm_eptgen` check that requests the ASID
+  flush (recommended: touches less NetBSD code; Zen has 32768 ASIDs);
+  B) bhyve's: per-CPU ASIDs with generations, reassigned on every CPU change
+  (no limit, but another piece of logic to write and test).
+- **S3. Order.**
+  A) phases A1–A7 as above, one at a time with a test on the ASUS
+  (recommended);
+  B) A1–A4 in a row and test only with micro-guests at the end (faster, but
+  a panic in A4 is harder to trace back to its cause).
