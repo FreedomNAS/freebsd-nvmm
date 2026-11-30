@@ -72,6 +72,9 @@ int		nvmm_pt_assign(struct nvmm_machine *mach, int bus, int slot,
 int		nvmm_pt_unassign(struct nvmm_machine *mach, int bus, int slot,
 		    int func);
 void		nvmm_pt_machine_destroy(struct nvmm_machine *mach);
+int		nvmm_pt_map_bar(struct nvmm_machine *mach, int bus, int slot,
+		    int func, vm_paddr_t gpa, vm_paddr_t hpa, size_t len,
+		    bool map);
 void		nvmm_pt_intr_msi(struct nvmm_machine *mach, uint64_t addr,
 		    uint64_t msg);
 

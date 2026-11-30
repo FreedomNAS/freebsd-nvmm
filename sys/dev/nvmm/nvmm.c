@@ -351,7 +351,16 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	/* Create the machine vmspace. */
 	mach->gpa_begin = 0;
 	mach->gpa_end = NVMM_MAX_RAM;
+#ifdef __FreeBSD__
+	/*
+	 * PCI passthrough: the firmware puts 64-bit BARs above the RAM, up to
+	 * the guest's physical address width (0x380000000000 with OVMF), so
+	 * the vmspace goes as far as bhyve's; RAM stays below gpa_end.
+	 */
+	mach->vm = os_vmspace_create(mach->gpa_begin, VM_MAXUSER_ADDRESS_LA48);
+#else
 	mach->vm = os_vmspace_create(mach->gpa_begin, mach->gpa_end);
+#endif
 	if (mach->vm == NULL) {
 		nvmm_machine_free(mach);
 		nvmm_machine_put(mach);
@@ -665,7 +674,12 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		if (__predict_true(exit->reason != NVMM_VCPU_EXIT_MEMORY)) {
 			break;
 		}
-		if (exit->u.mem.gpa >= mach->gpa_end) {
+		if (exit->u.mem.gpa >= mach->gpa_end
+#ifdef __FreeBSD__
+		    /* The BARs of an assigned device can be above the RAM. */
+		    && mach->iommu == NULL
+#endif
+		    ) {
 			break;
 		}
 		if (os_vmspace_fault(vm, exit->u.mem.gpa, exit->u.mem.prot)) {
@@ -1281,6 +1295,24 @@ nvmm_assign_device(struct nvmm_owner *owner,
 	return error;
 }
 
+static int
+nvmm_map_bar(struct nvmm_owner *owner, struct nvmm_ioc_map_bar *args,
+    bool map)
+{
+	struct nvmm_machine *mach;
+	int error;
+
+	if (args->bus > 255 || args->slot > 31 || args->func > 7)
+		return EINVAL;
+	error = nvmm_machine_get(owner, args->machid, &mach, false);
+	if (error)
+		return error;
+	error = nvmm_pt_map_bar(mach, args->bus, args->slot, args->func,
+	    args->gpa, args->hpa, args->size, map);
+	nvmm_machine_put(mach);
+	return error;
+}
+
 #ifdef NVMM_DEBUG
 static int
 nvmm_debug_pt(struct nvmm_owner *owner, struct nvmm_ioc_debug_pt *args)
@@ -1344,6 +1376,10 @@ nvmm_ioctl_internal(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		return nvmm_assign_device(owner, data, true);
 	case NVMM_IOC_UNASSIGN_DEVICE:
 		return nvmm_assign_device(owner, data, false);
+	case NVMM_IOC_MAP_BAR:
+		return nvmm_map_bar(owner, data, true);
+	case NVMM_IOC_UNMAP_BAR:
+		return nvmm_map_bar(owner, data, false);
 #endif
 #ifdef NVMM_DEBUG
 	case NVMM_IOC_DEBUG_GPA:

@@ -171,4 +171,22 @@ struct nvmm_ioc_assign_device {
 #define NVMM_IOC_ASSIGN_DEVICE		_IOW ('N', 40, struct nvmm_ioc_assign_device)
 #define NVMM_IOC_UNASSIGN_DEVICE	_IOW ('N', 41, struct nvmm_ioc_assign_device)
 
+/*
+ * Map a memory BAR of an assigned device (hpa, its host address) into the
+ * guest at gpa, so that the guest reaches it without exits; unmap it when
+ * the guest moves or disables the BAR. Page-aligned, inside the BAR.
+ */
+struct nvmm_ioc_map_bar {
+	nvmm_machid_t machid;
+	uint32_t bus;
+	uint32_t slot;
+	uint32_t func;
+	gpaddr_t gpa;
+	uint64_t hpa;
+	uint64_t size;
+};
+
+#define NVMM_IOC_MAP_BAR		_IOW ('N', 42, struct nvmm_ioc_map_bar)
+#define NVMM_IOC_UNMAP_BAR		_IOW ('N', 43, struct nvmm_ioc_map_bar)
+
 #endif /* _NVMM_IOCTL_H_ */

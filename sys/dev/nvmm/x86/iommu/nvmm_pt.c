@@ -478,6 +478,24 @@ nvmm_pt_unassign_device(struct nvmm_machine *mach, int bus, int slot,
 	return (error);
 }
 
+/* NVMM_IOC_MAP_BAR and NVMM_IOC_UNMAP_BAR, under the machine's lock. */
+int
+nvmm_pt_map_bar(struct nvmm_machine *mach, int bus, int slot, int func,
+    vm_paddr_t gpa, vm_paddr_t hpa, size_t len, bool map)
+{
+	int error;
+
+	if (gpa + len < gpa || gpa + len > vm_map_max(&mach->vm->vm_map))
+		return (EINVAL);
+	sx_xlock(&nvmm_pt_sx);
+	if (map)
+		error = ppt_map_mmio(mach, bus, slot, func, gpa, len, hpa);
+	else
+		error = ppt_unmap_mmio(mach, bus, slot, func, gpa, len);
+	sx_xunlock(&nvmm_pt_sx);
+	return (error);
+}
+
 /* NVMM_IOC_UNASSIGN_DEVICE, under the machine's lock as writer. */
 int
 nvmm_pt_unassign(struct nvmm_machine *mach, int bus, int slot, int func)

@@ -114,6 +114,17 @@ int nvmm_vcpu_run(struct nvmm_machine *, struct nvmm_vcpu *);
 
 int nvmm_gpa_map(struct nvmm_machine *, uintptr_t, gpaddr_t, size_t, int);
 int nvmm_gpa_unmap(struct nvmm_machine *, uintptr_t, gpaddr_t, size_t);
+
+#ifdef __FreeBSD__
+/* PCI passthrough of a device claimed by ppt (pptdevs), FreeBSD only. */
+int nvmm_assign_device(struct nvmm_machine *, unsigned, unsigned, unsigned);
+int nvmm_unassign_device(struct nvmm_machine *, unsigned, unsigned,
+    unsigned);
+int nvmm_map_bar(struct nvmm_machine *, unsigned, unsigned, unsigned,
+    gpaddr_t, uint64_t, size_t);
+int nvmm_unmap_bar(struct nvmm_machine *, unsigned, unsigned, unsigned,
+    gpaddr_t, size_t);
+#endif
 int nvmm_hva_map(struct nvmm_machine *, uintptr_t, size_t);
 int nvmm_hva_unmap(struct nvmm_machine *, uintptr_t, size_t);
 

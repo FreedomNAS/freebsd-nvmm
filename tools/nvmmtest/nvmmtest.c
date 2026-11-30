@@ -41,6 +41,7 @@
 #include <sys/types.h>
 #include <sys/cpuset.h>
 #include <sys/ioctl.h>
+#include <sys/pciio.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
@@ -2160,6 +2161,75 @@ pt_check_counters(u_int domains, u_long pages, const char *what)
 	    "expected %u and %lu", what, d, p, domains, pages);
 }
 
+static int
+pt_bar(int fd, nvmm_machid_t machid, bool map, gpaddr_t gpa, uint64_t hpa,
+    uint64_t size)
+{
+	struct nvmm_ioc_map_bar args = {
+		.machid = machid, .bus = pt_bsf[0], .slot = pt_bsf[1],
+		.func = pt_bsf[2], .gpa = gpa, .hpa = hpa, .size = size
+	};
+
+	return ioctl(fd, map ? NVMM_IOC_MAP_BAR : NVMM_IOC_UNMAP_BAR,
+	    &args) == -1 ? errno : 0;
+}
+
+/* P3: the device's first memory BAR into the guest and out again. */
+static void
+pt_check_bar(int fd, nvmm_machid_t machid)
+{
+	struct pci_bar_io bio;
+	const gpaddr_t gpa = 0x80000000;
+	uint64_t hpa = 0, len = 0;
+	int pcifd, i, error;
+
+	pcifd = open("/dev/pci", O_RDONLY);
+	if (pcifd == -1) {
+		check(false, "pt: open /dev/pci: %s", strerror(errno));
+		return;
+	}
+	for (i = 0; i < 6 && len == 0; i++) {
+		memset(&bio, 0, sizeof(bio));
+		bio.pbi_sel.pc_bus = pt_bsf[0];
+		bio.pbi_sel.pc_dev = pt_bsf[1];
+		bio.pbi_sel.pc_func = pt_bsf[2];
+		bio.pbi_reg = 0x10 + 4 * i;
+		if (ioctl(pcifd, PCIOCGETBAR, &bio) == -1 ||
+		    bio.pbi_length < (uint64_t)getpagesize() ||
+		    (bio.pbi_base & 1) != 0)
+			continue;
+		hpa = bio.pbi_base & ~0xfULL;
+		len = bio.pbi_length;
+	}
+	close(pcifd);
+	if (len == 0) {
+		printf("pt: no page-sized memory BAR, BAR mapping not tested\n");
+		return;
+	}
+	printf("pt: BAR at %#jx, %ju bytes\n", (uintmax_t)hpa,
+	    (uintmax_t)len);
+	error = pt_bar(fd, machid, true, gpa, hpa + len, getpagesize());
+	check(error == EINVAL, "pt: map outside the BAR: expected EINVAL, "
+	    "got %s", error ? strerror(error) : "success");
+	error = pt_bar(fd, machid, true, 0x100000, hpa, len);
+	check(error != 0, "pt: map a BAR over guest RAM: expected an error");
+	error = pt_bar(fd, machid, true, gpa, hpa, len);
+	check(error == 0, "pt: map BAR: %s", strerror(error));
+	error = pt_bar(fd, machid, false, gpa, 0, len);
+	check(error == 0, "pt: unmap BAR: %s", strerror(error));
+	error = pt_bar(fd, machid, false, gpa, 0, len);
+	check(error == ENOENT, "pt: unmap BAR twice: expected ENOENT, got %s",
+	    error ? strerror(error) : "success");
+	error = pt_bar(fd, machid, true, 0x380000000000ULL, hpa, len);
+	check(error == 0, "pt: map BAR above the RAM, where OVMF puts it: %s",
+	    strerror(error));
+	error = pt_bar(fd, machid, false, 0x380000000000ULL, 0, len);
+	check(error == 0, "pt: unmap the high BAR: %s", strerror(error));
+	error = pt_bar(fd, machid, true, gpa, hpa, len);
+	check(error == 0, "pt: map BAR again: %s", strerror(error));
+	pt_check_range(fd, machid, 0x100000, 8, true, "pt: RAM with a BAR");
+}
+
 static void
 test_pt(int fd, const char *device)
 {
@@ -2257,6 +2327,8 @@ test_pt(int fd, const char *device)
 		    (uintmax_t)a.iommu_hpa, (uintmax_t)b.iommu_hpa);
 	}
 	pt_check_counters(d0 + 1, p0 + 12, "pt: after gpa_map over");
+
+	pt_check_bar(fd, machid);
 
 	error = pt_assign(fd, machid, false);
 	check(error == 0, "pt: unassign: %s", strerror(error));

@@ -501,6 +501,67 @@ nvmm_gpa_unmap(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
 	return 0;
 }
 
+#ifdef __FreeBSD__
+static int
+__device_ioctl(struct nvmm_machine *mach, unsigned long cmd, unsigned bus,
+    unsigned slot, unsigned func)
+{
+	struct nvmm_ioc_assign_device args;
+
+	args.machid = mach->machid;
+	args.bus = bus;
+	args.slot = slot;
+	args.func = func;
+	return ioctl(nvmm_fd, cmd, &args) == -1 ? -1 : 0;
+}
+
+int
+nvmm_assign_device(struct nvmm_machine *mach, unsigned bus, unsigned slot,
+    unsigned func)
+{
+	return __device_ioctl(mach, NVMM_IOC_ASSIGN_DEVICE, bus, slot, func);
+}
+
+int
+nvmm_unassign_device(struct nvmm_machine *mach, unsigned bus, unsigned slot,
+    unsigned func)
+{
+	return __device_ioctl(mach, NVMM_IOC_UNASSIGN_DEVICE, bus, slot, func);
+}
+
+static int
+__bar_ioctl(struct nvmm_machine *mach, unsigned long cmd, unsigned bus,
+    unsigned slot, unsigned func, gpaddr_t gpa, uint64_t hpa, size_t size)
+{
+	struct nvmm_ioc_map_bar args;
+
+	args.machid = mach->machid;
+	args.bus = bus;
+	args.slot = slot;
+	args.func = func;
+	args.gpa = gpa;
+	args.hpa = hpa;
+	args.size = size;
+	return ioctl(nvmm_fd, cmd, &args) == -1 ? -1 : 0;
+}
+
+int
+nvmm_map_bar(struct nvmm_machine *mach, unsigned bus, unsigned slot,
+    unsigned func, gpaddr_t gpa, uint64_t hpa, size_t size)
+{
+	return __bar_ioctl(mach, NVMM_IOC_MAP_BAR, bus, slot, func, gpa, hpa,
+	    size);
+}
+
+int
+nvmm_unmap_bar(struct nvmm_machine *mach, unsigned bus, unsigned slot,
+    unsigned func, gpaddr_t gpa, size_t size)
+{
+	return __bar_ioctl(mach, NVMM_IOC_UNMAP_BAR, bus, slot, func, gpa, 0,
+	    size);
+}
+#endif
+
 int
 nvmm_hva_map(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 {

@@ -1066,3 +1066,52 @@ pages over all of RAM, `vmstat -m` amdvi), once, when the IOMMU comes up.
 
 Next: P3, the QEMU device: config space through `/dev/pci`, BARs mapped
 with a new ioctl over `nvmm_pt_map_mmio`, the MSI-X table trapped.
+
+### 16.10 P3: the QEMU device and the BARs (2026-11-30)
+
+What went in:
+
+- Kernel: `NVMM_IOC_MAP_BAR`/`NVMM_IOC_UNMAP_BAR` (`'N'` 42/43,
+  `{machid, bus, slot, func, gpa, hpa, size}`) over ppt's
+  `ppt_map_mmio`/`ppt_unmap_mmio`: a memory BAR of an assigned device in
+  the guest (OBJT_SG, uncacheable), page-aligned and inside the BAR.
+- On FreeBSD the machine's vmspace now ends at `VM_MAXUSER_ADDRESS_LA48`,
+  as bhyve's, instead of `gpa_end` (128 GB): OVMF puts 64-bit BARs above
+  the RAM, at `0x380000000000` with the ASUS's 48 address bits. RAM stays
+  below `gpa_end`; the memory exit path faults beyond it only for machines
+  with an assigned device.
+- `libnvmm`: `nvmm_assign_device`, `nvmm_unassign_device`, `nvmm_map_bar`,
+  `nvmm_unmap_bar` (FreeBSD only, in `nvmm.h`).
+- QEMU (`qemu/nvmm-pt.c`, `qemu/nvmm-pt.h`, added to a patched 11.1.2 tree
+  by `qemu/apply.sh`): `-device nvmm-pci-passthru,host=BB:DD.F` (hex, as
+  vfio-pci). It assigns the device at realize; the config header is QEMU's
+  (BARs, command, ROM hidden), the command register's I/O, memory and bus
+  master bits are also written to the device, every other config byte is
+  the device's through `/dev/pci` (`PCIOCREAD`/`PCIOCWRITE`); MSI and
+  MSI-X are taken out of the capability list until P4. BARs are QEMU I/O
+  regions forwarded with `PCIOCBARIO` (slow path); after each config write
+  a page-aligned memory BAR is mapped by nvmm where the guest put it (fast
+  path), and moved or removed with it. An address nvmm refuses is not
+  retried.
+
+Results on the ASUS (Alpine virt guest, OVMF, `host=01:00.0` = the Wi-Fi
+card claimed by ppt):
+
+| Test | Result |
+|---|---|
+| `nvmmtest pt`: BAR outside the device refused, over guest RAM refused, map/unmap/again, high address `0x380000000000` | ok |
+| guest sees `8086:24fd` class `0x028000` at `00:06.0`, BAR 0 64-bit 8 KB | ok |
+| first try: BAR at `0x380000000000` refused (`gpa_end`), slow path still worked; fixed as above | fixed |
+| guest maps BAR 0 (`resource0`) and reads `CSR_HW_REV` = `0x230`, 5 of 5, the value the host's iwm driver printed before the card was claimed; no slow-path warning, so through nvmm's mapping | ok |
+| QEMU exits 0; `hw.nvmm.pt` domains and pages 0; AMD-Vi event log empty | ok |
+
+Build used for the test: QEMU 11.1.2 from FreeBSD's distcache (SHA256 as
+in the port's distinfo), the port's patches, `apply.sh`, x86_64-softmmu
+only, linked with the new libnvmm through an rpath; the packaged QEMU and
+libnvmm on the ASUS are untouched. Packaging (the port's `files/` and the
+freedomnas-nvmm release) waits for P4.
+
+Next: P4, interrupts: MSI and MSI-X emulated in QEMU (`msi_init`,
+`msix_init` over the device's table), the host vectors set up with
+`ppt_setup_msi`/`ppt_setup_msix` and delivered through eventfds that QEMU
+turns into guest MSIs.
