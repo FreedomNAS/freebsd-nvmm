@@ -837,3 +837,115 @@ A7 remains (package with both backends), then S3 on the ASUS.
   (recommended);
   B) A1–A4 in a row and test only with micro-guests at the end (faster, but
   a panic in A4 is harder to trace back to its cause).
+
+## 16. PCI passthrough: feasibility study (2026-11-30)
+
+Question: can a QEMU guest on NVMM own a real PCI device (USB controller,
+sound card, network card, later a GPU) on FreeBSD, the way bhyve does with
+`ppt` and KVM does with VFIO? This section is a reading of the FreeBSD 15.1
+sources in `refs/freebsd` and of our port; nothing was built or loaded.
+
+### 16.1 Verdict
+
+Feasible. The hardest kernel part (driving the IOMMU) already exists in
+FreeBSD, inside bhyve's `vmm.ko`, as BSD-licensed code with very few ties to
+the rest of bhyve, and our guest memory model is the same as bhyve's. The
+largest new piece is in QEMU, not in the kernel. A GPU is a separate, much
+riskier goal (see 16.6).
+
+### 16.2 What bhyve has, and how tied it is to bhyve
+
+| File (sys/amd64/vmm) | Lines | Job | Ties to bhyve |
+|---|---|---|---|
+| `io/iommu.c` | 363 | backend switch, host domain, domains, mappings | `vmm_is_intel()`, `vmm_is_svm()`, `vmm_mem_maxaddr()`, sysctl names |
+| `intel/vtd.c` | 779 | Intel VT-d (DMAR) driver | none beyond `iommu.h` |
+| `amd/amdvi_hw.c`, `amdviiommu.c`, `ivrs_drv.c` | ~2300 | AMD-Vi driver, IVRS parsing | sysctl names |
+| `io/ppt.c` | 857 | claims `pptdevs`, BAR mapping, MSI/MSI-X handlers | `struct vm`, `vm_map_mmio()`, `vm_iommu_domain()`, `lapic_intr_msi()` |
+| `vmm.c` `vm_iommu_map/unmap`, `vm_assign_pptdev` | ~130 | IOMMU domain per VM, gpa → hpa for wired memory | `struct vm` memsegs |
+| `vmm_mem_machdep.c` `vmm_mmio_alloc` | ~60 | BAR pages into the guest vmspace (OBJT_SG, uncacheable) | none: takes a `struct vmspace` |
+
+bhyve's own IOMMU drivers are used instead of the kernel's busdma DMAR
+(`hw.dmar.enable` must stay off). Since `nvmm.ko` already refuses to load
+next to `vmm.ko`, the two can never fight over the IOMMU units.
+
+### 16.3 Why our port fits
+
+- Guest memory is a `struct vmspace` with an EPT/RVI pmap
+  (`os_vmspace_create`), exactly like bhyve. `pmap_extract()` on it gives
+  the host page of a guest page, which is what `vm_iommu_map` needs.
+- `nvmm_gpa_map` maps the machine's VM object with
+  `os_vmobj_map_user(..., false /* !wired */, ...)`: wiring for DMA is the
+  same call with `true` once a device is assigned (and a `vm_map_wire` of
+  what is already mapped at assignment time).
+- `vmm_mmio_alloc` works on any vmspace: it can be called on `mach->vm` for
+  the BARs unchanged.
+- FreeBSD 15.1 exports `eventfd_get()`/`eventfd_signal()` to the kernel
+  (`sys/eventfd.h`), so a device interrupt can wake QEMU through an eventfd,
+  which QEMU's `EventNotifier` already uses on FreeBSD.
+
+### 16.4 What has to be written
+
+Kernel (`nvmm.ko`, FreeBSD-specific files):
+
+1. Import `iommu.c`, `vtd.c` and the AMD-Vi files, renamed under
+   `hw.nvmm.iommu`; replace the three `vmm_*` helpers.
+2. Import `ppt.c`, with `struct nvmm_machine` instead of `struct vm`;
+   claim devices with the same `pptdevs` loader tunable bhyve uses.
+3. Per machine: an IOMMU domain created at the first assignment; wire guest
+   memory; keep the domain in sync in `nvmm_gpa_map`/`nvmm_gpa_unmap`
+   (QEMU remaps often: PAM, SMRAM, ROM and emulated BARs), which bhyve does
+   not need because its map is fixed.
+4. Interrupts: NVMM has no in-kernel LAPIC, QEMU emulates it. The MSI/MSI-X
+   handler of an assigned device signals an eventfd per vector; QEMU then
+   delivers the MSI through its own APIC (`nvmm_vcpu_inject`). One extra
+   hop through user space compared with bhyve: fine for USB, sound, NICs.
+5. New ioctls (assign/unassign device, map/unmap BAR, set MSI and MSI-X
+   vector → eventfd) and their `libnvmm` wrappers.
+
+QEMU:
+
+6. A new device, e.g. `nvmm-pci-passthru`, that reads and writes the real
+   config space through `/dev/pci` (`PCIOCREAD`/`PCIOCWRITE`), emulates the
+   parts the guest must not touch (BARs, MSI/MSI-X capabilities, the MSI-X
+   table), maps BARs through the new ioctl, and wires the eventfds to its
+   MSI vectors. Models: bhyve's `usr.sbin/bhyve/pci_passthru.c` (same
+   job, same `/dev/pci` interface) and QEMU's own `hw/xen/xen_pt*.c`, a
+   passthrough device that is not VFIO.
+
+### 16.5 Size and order
+
+Rough size, from the files above: kernel ~4000 imported lines (mostly
+unchanged) plus ~800 new; QEMU device ~1500–2500 new lines. Comparable to
+the SVM port for the kernel, plus the QEMU device on top.
+
+1. P1: IOMMU drivers in `nvmm.ko`, host domain only, device claim through
+   `pptdevs`; boot with a claimed USB controller, no guest yet.
+2. P2: domain per machine, wired memory, gpa sync; a test in `nvmmtest`
+   that checks the IOMMU mappings against the guest's pages.
+3. P3: BAR mapping and config space in QEMU; a guest sees the device.
+4. P4: MSI/MSI-X through eventfds; a guest uses a whole USB controller
+   (keyboard, USB sound card, disk).
+5. P5: a PCI NIC or sound card; then AMD-Vi on the ASUS.
+6. Later, separately: GPU.
+
+### 16.6 Risks
+
+- GPUs: option ROM, function level reset that some cards lack, vendor
+  drivers that detect a VM. Hard on bhyve and on KVM too; no promise.
+- INTx (legacy interrupts) is more work than MSI; bhyve supports only
+  MSI/MSI-X, and so would we at first.
+- Every page of a guest with a device is wired: no overcommit, as on bhyve
+  and VFIO.
+- RMRR regions (USB and graphics on Intel boards) must stay identity mapped;
+  `vtd.c` handles them for the host domain, to check for guest domains.
+- Upstream: NetBSD has, as far as we know, no VT-d driver of its own, so
+  what can be proposed there is the ioctl API and the QEMU device, with the
+  kernel side per operating system. On FreeBSD NVMM is not in base: the
+  natural home is this port.
+
+### 16.7 Hardware
+
+- i5-4440 test box (Intel DH87RL): ACPI DMAR table present, two DRHD units
+  and interrupt remapping (checked under Linux, 2026-11-30). VT-d is usable.
+- ASUS AIO (Ryzen 7 3700U): not checked yet (offline); look for the IVRS
+  table with `acpidump -t`.
