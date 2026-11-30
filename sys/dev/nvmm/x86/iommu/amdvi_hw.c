@@ -1364,6 +1364,34 @@ amdvi_invalidate_tlb(void *arg)
 	return (0);
 }
 
+/*
+ * nvmm: walk the domain's page table, read only. amdvi_set_pt() always
+ * builds four levels from PML4SHIFT down and maps 4 KB leaves.
+ */
+static int
+amdvi_lookup(void *arg, vm_paddr_t gpa, vm_paddr_t *hpa)
+{
+	struct amdvi_domain *domain;
+	uint64_t *pt, pte;
+	int shift;
+
+	domain = (struct amdvi_domain *)arg;
+	if (domain->ptp == NULL)
+		return (ENOENT);
+	pt = domain->ptp;
+	for (shift = PML4SHIFT; shift > PAGE_SHIFT; shift -= 9) {
+		pte = pt[(gpa >> shift) & 0x1FF];
+		if ((pte & AMDVI_PT_PRESENT) == 0)
+			return (ENOENT);
+		pt = (uint64_t *)PHYS_TO_DMAP(pte & AMDVI_PT_MASK);
+	}
+	pte = pt[(gpa >> PAGE_SHIFT) & 0x1FF];
+	if ((pte & AMDVI_PT_PRESENT) == 0)
+		return (ENOENT);
+	*hpa = (pte & AMDVI_PT_MASK) | (gpa & PAGE_MASK);
+	return (0);
+}
+
 const struct iommu_ops iommu_ops_amd = {
 	.init = amdvi_init,
 	.cleanup = amdvi_cleanup,
@@ -1376,4 +1404,5 @@ const struct iommu_ops iommu_ops_amd = {
 	.add_device = amdvi_add_device,
 	.remove_device = amdvi_remove_device,
 	.invalidate_tlb = amdvi_invalidate_tlb,
+	.lookup = amdvi_lookup,
 };

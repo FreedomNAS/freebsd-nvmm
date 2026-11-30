@@ -55,4 +55,19 @@ struct nvmm_ioc_debug_gpa {
  */
 #define NVMM_IOC_DEBUG_IOMMU	_IO('N', 101)
 
+/*
+ * FreeBSD, PCI passthrough phase P2: where one guest page is, seen by the
+ * guest (its EPT/NPT pmap) and by an assigned device (the machine's IOMMU
+ * domain). iommu_error is ENXIO without a domain, ENOENT when unmapped.
+ */
+struct nvmm_ioc_debug_pt {
+	nvmm_machid_t machid;
+	gpaddr_t gpa;
+	uint64_t ept_hpa;	/* 0 when not mapped */
+	uint64_t iommu_hpa;
+	int iommu_error;
+};
+
+#define NVMM_IOC_DEBUG_PT	_IOWR('N', 102, struct nvmm_ioc_debug_pt)
+
 #endif /* _NVMM_DEBUG_H_ */

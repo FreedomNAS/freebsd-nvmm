@@ -1009,3 +1009,60 @@ Results on the ASUS (AMD-Vi, debug module):
 Intel VT-d (`vtd.c`) is built but not run yet: the i5 box runs Debian now.
 Next: P2, a domain per machine with its memory wired and kept in sync with
 `nvmm_gpa_map`/`nvmm_gpa_unmap`.
+
+### 16.9 P2: a domain per machine, wired memory, gpa sync (2026-11-30)
+
+What went in:
+
+- ABI (FreeBSD extension, `nvmm_ioctl.h`): `NVMM_IOC_ASSIGN_DEVICE` and
+  `NVMM_IOC_UNASSIGN_DEVICE` (`'N'` 40 and 41, `{machid, bus, slot,
+  func}`, PCI segment 0 like bhyve). The first device creates the machine's
+  IOMMU domain (up to `gpa_end`), wires every guest RAM entry of its
+  vmspace and maps each page to the host page `pmap_extract()` gives on the
+  guest's EPT/NPT pmap; the last device, `NVMM_IOC_MACHINE_DESTROY` and the
+  owner's exit (`nvmm_kill_machines`) give the devices back (ppt resets
+  them) and remove the domain.
+- `nvmm_gpa_map`/`nvmm_gpa_unmap`: with a domain, the range leaves the
+  domain before the vmspace changes (a fixed mapping replaces what was
+  there, and the IOMMU must stop pointing at those pages before they can be
+  freed), and a new mapping enters it afterwards; a failed map puts the old
+  range back. A global sx (`nvmm_pt_sx`, after the machine lock) orders all
+  of it.
+- `iommu_ops.lookup` (new op, `vtd.c` and `amdvi_hw.c`): read-only walk of
+  a domain. Used to remove only pages that are mapped: `amdvi_set_pt()`
+  with an empty directory entry follows it to physical page 0.
+- `hw.nvmm.pt.domains`, `hw.nvmm.pt.pages`.
+- Debug build: `NVMM_IOC_DEBUG_PT` (`'N'` 102) returns a guest page as the
+  guest sees it and as the domain does; `nvmmtest pt bus/slot/func`.
+
+Decisions taken without asking:
+
+- I3. Assigning needs `PRIV_DRIVER` (root): a device in a guest is more
+  than access to `/dev/nvmm` gives.
+- I4. Guest RAM is wired as `VM_MAP_WIRE_SYSTEM`, not counted against
+  `vm.max_user_wired`: a passthrough guest is wired as a whole, as with
+  bhyve and VFIO.
+- I5. The IOMMU maps guest RAM read-write, read-only guest mappings
+  included, as bhyve does.
+
+Results on the ASUS (AMD-Vi, `ppt0` = the Wi-Fi card, debug module loaded
+by the loader):
+
+| Test | Result |
+|---|---|
+| no domain before the first device | ok |
+| assign: domain +1, 12 pages; every page of the rw and ro ranges at the guest's host page; a hole unmapped | ok |
+| host writes through the hva: pages do not move | ok |
+| the device to a second machine, or twice: `EBUSY` | ok |
+| gpa_unmap: pages leave; gpa_map: pages enter; fixed gpa_map over two pages: they point at the new pages | ok |
+| unassign: domain and pages back to 0; again: error | ok |
+| destroy with a device; owner exits with a device (child): domain and pages back to 0, device free again | ok |
+| a device ppt did not claim: `ENOENT` | ok |
+| AMD-Vi event log empty; full `nvmmtest` | ok |
+| 50 runs: wired pages +36 (idle noise +19 in 30 s), `nvmm_pt` malloc 0 in use | no leak |
+
+The host domain's identity page tables take about 26 MB on the ASUS (4 KB
+pages over all of RAM, `vmstat -m` amdvi), once, when the IOMMU comes up.
+
+Next: P3, the QEMU device: config space through `/dev/pci`, BARs mapped
+with a new ioctl over `nvmm_pt_map_mmio`, the MSI-X table trapped.

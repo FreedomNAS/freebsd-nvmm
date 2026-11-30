@@ -59,11 +59,27 @@ int		nvmm_pt_unmap_mmio(struct nvmm_machine *mach, vm_paddr_t gpa,
 		    size_t len);
 int		nvmm_pt_unassign_device(struct nvmm_machine *mach, int bus,
 		    int slot, int func);
+
+/* Called by nvmm.c (FreeBSD only). */
+bool		nvmm_pt_gpa_lock(struct nvmm_machine *mach);
+void		nvmm_pt_gpa_unlock(void);
+void		nvmm_pt_gpa_release(struct nvmm_machine *mach,
+		    vm_offset_t start, vm_offset_t end);
+int		nvmm_pt_gpa_acquire(struct nvmm_machine *mach,
+		    vm_offset_t start, vm_offset_t end);
+int		nvmm_pt_assign(struct nvmm_machine *mach, int bus, int slot,
+		    int func);
+int		nvmm_pt_unassign(struct nvmm_machine *mach, int bus, int slot,
+		    int func);
+void		nvmm_pt_machine_destroy(struct nvmm_machine *mach);
 void		nvmm_pt_intr_msi(struct nvmm_machine *mach, uint64_t addr,
 		    uint64_t msg);
 
 #ifdef NVMM_DEBUG
+struct nvmm_ioc_debug_pt;
 int		nvmm_pt_debug_iommu(void);
+void		nvmm_pt_debug_gpa(struct nvmm_machine *mach,
+		    struct nvmm_ioc_debug_pt *args);
 #endif
 
 #endif /* _NVMM_PT_H_ */

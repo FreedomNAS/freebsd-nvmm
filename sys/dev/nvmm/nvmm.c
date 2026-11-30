@@ -48,9 +48,9 @@
 #include <dev/nvmm/nvmm_ioctl.h>
 #ifdef NVMM_DEBUG
 #include <dev/nvmm/nvmm_debug.h>
+#endif
 #ifdef __FreeBSD__
 #include <dev/nvmm/x86/iommu/nvmm_pt.h>
-#endif
 #endif
 
 static struct nvmm_machine machines[NVMM_MAX_MACHINES];
@@ -290,6 +290,9 @@ nvmm_kill_machines(struct nvmm_owner *owner)
 			nvmm_vcpu_put(vcpu);
 			os_atomic_dec_uint(&mach->ncpus);
 		}
+#ifdef __FreeBSD__
+		nvmm_pt_machine_destroy(mach);
+#endif
 		(*nvmm_impl->machine_destroy)(mach);
 
 		/*
@@ -390,6 +393,9 @@ nvmm_machine_destroy(struct nvmm_owner *owner,
 		os_atomic_dec_uint(&mach->ncpus);
 	}
 
+	#ifdef __FreeBSD__
+	nvmm_pt_machine_destroy(mach);
+#endif
 	(*nvmm_impl->machine_destroy)(mach);
 
 	/* Free the comm VM object. */
@@ -884,6 +890,9 @@ nvmm_gpa_map(struct nvmm_owner *owner, struct nvmm_ioc_gpa_map *args)
 	gpaddr_t gpa_end;
 	size_t off;
 	int error;
+#ifdef __FreeBSD__
+	bool ptlocked = false, pt = false;
+#endif
 
 	error = nvmm_machine_get(owner, args->machid, &mach, false);
 	if (error)
@@ -930,6 +939,14 @@ nvmm_gpa_map(struct nvmm_owner *owner, struct nvmm_ioc_gpa_map *args)
 		goto out;
 	}
 
+#ifdef __FreeBSD__
+	/* PCI passthrough: keep the machine's IOMMU domain in sync. */
+	ptlocked = true;
+	pt = nvmm_pt_gpa_lock(mach);
+	if (pt)
+		nvmm_pt_gpa_release(mach, gpa, gpa_end);
+#endif
+
 	/*
 	 * Map the VM object into the machine address space, as pageable.
 	 * The mapping takes its own reference.
@@ -950,6 +967,18 @@ nvmm_gpa_map(struct nvmm_owner *owner, struct nvmm_ioc_gpa_map *args)
 	}
 
 out:
+#ifdef __FreeBSD__
+	if (ptlocked) {
+		/* On failure, what was there before goes back in the domain. */
+		if (pt && nvmm_pt_gpa_acquire(mach, gpa, gpa_end) != 0 &&
+		    error == 0) {
+			os_vmobj_unmap(os_vmspace_get_vmmap(mach->vm), gpa,
+			    gpa_end, false);
+			error = ENOMEM;
+		}
+		nvmm_pt_gpa_unlock();
+	}
+#endif
 	nvmm_machine_put(mach);
 	return error;
 }
@@ -991,9 +1020,17 @@ nvmm_gpa_unmap(struct nvmm_owner *owner, struct nvmm_ioc_gpa_unmap *args)
 		goto out;
 	}
 
+#ifdef __FreeBSD__
+	/* PCI passthrough: out of the IOMMU domain before it is freed. */
+	if (nvmm_pt_gpa_lock(mach))
+		nvmm_pt_gpa_release(mach, gpa, gpa_end);
+#endif
 	/* Unmap the memory from the machine. */
 	os_vmobj_unmap(os_vmspace_get_vmmap(mach->vm), gpa, gpa + args->size,
 	    false);
+#ifdef __FreeBSD__
+	nvmm_pt_gpa_unlock();
+#endif
 
 out:
 	nvmm_machine_put(mach);
@@ -1221,6 +1258,49 @@ out:
 }
 #endif
 
+#ifdef __FreeBSD__
+static int
+nvmm_assign_device(struct nvmm_owner *owner,
+    struct nvmm_ioc_assign_device *args, bool assign)
+{
+	struct nvmm_machine *mach;
+	int error;
+
+	if (args->bus > 255 || args->slot > 31 || args->func > 7)
+		return EINVAL;
+	error = nvmm_machine_get(owner, args->machid, &mach, true);
+	if (error)
+		return error;
+	if (assign)
+		error = nvmm_pt_assign(mach, args->bus, args->slot,
+		    args->func);
+	else
+		error = nvmm_pt_unassign(mach, args->bus, args->slot,
+		    args->func);
+	nvmm_machine_put(mach);
+	return error;
+}
+
+#ifdef NVMM_DEBUG
+static int
+nvmm_debug_pt(struct nvmm_owner *owner, struct nvmm_ioc_debug_pt *args)
+{
+	struct nvmm_machine *mach;
+	int error;
+
+	error = nvmm_machine_get(owner, args->machid, &mach, false);
+	if (error)
+		return error;
+	if ((args->gpa % PAGE_SIZE) != 0 || args->gpa >= mach->gpa_end)
+		error = EINVAL;
+	else
+		nvmm_pt_debug_gpa(mach, args);
+	nvmm_machine_put(mach);
+	return error;
+}
+#endif
+#endif
+
 static int
 nvmm_ioctl_internal(struct nvmm_owner *owner, unsigned long cmd, void *data)
 {
@@ -1259,12 +1339,20 @@ nvmm_ioctl_internal(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		return nvmm_hva_unmap(owner, data);
 	case NVMM_IOC_CTL:
 		return nvmm_ctl(owner, data);
+#ifdef __FreeBSD__
+	case NVMM_IOC_ASSIGN_DEVICE:
+		return nvmm_assign_device(owner, data, true);
+	case NVMM_IOC_UNASSIGN_DEVICE:
+		return nvmm_assign_device(owner, data, false);
+#endif
 #ifdef NVMM_DEBUG
 	case NVMM_IOC_DEBUG_GPA:
 		return nvmm_debug_gpa(owner, data);
 #ifdef __FreeBSD__
 	case NVMM_IOC_DEBUG_IOMMU:
 		return nvmm_pt_debug_iommu();
+	case NVMM_IOC_DEBUG_PT:
+		return nvmm_debug_pt(owner, data);
 #endif
 #endif
 	default:

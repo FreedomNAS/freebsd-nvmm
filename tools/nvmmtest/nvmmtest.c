@@ -2069,6 +2069,252 @@ test_iommu(int fd)
 	    sysctl_int("hw.nvmm.iommu.initialized"));
 }
 
+/*
+ * PCI passthrough phase P2 (PORTING.md section 16), debug build, as root,
+ * with a device claimed by ppt: the machine's IOMMU domain must map every
+ * guest page to the host page the guest itself uses, follow gpa_map and
+ * gpa_unmap, and go away with the last device, the machine, or its owner.
+ */
+static u_long
+sysctl_ulong(const char *name)
+{
+	u_long v = 0;
+	size_t len = sizeof(v);
+
+	if (sysctlbyname(name, &v, &len, NULL, 0) == -1)
+		return (u_long)-1;
+	return v;
+}
+
+static u_int
+sysctl_uint(const char *name)
+{
+	u_int v = 0;
+	size_t len = sizeof(v);
+
+	if (sysctlbyname(name, &v, &len, NULL, 0) == -1)
+		return (u_int)-1;
+	return v;
+}
+
+static unsigned pt_bsf[3];
+
+static int
+pt_assign(int fd, nvmm_machid_t machid, bool assign)
+{
+	struct nvmm_ioc_assign_device args = {
+		.machid = machid, .bus = pt_bsf[0], .slot = pt_bsf[1],
+		.func = pt_bsf[2]
+	};
+
+	return ioctl(fd, assign ? NVMM_IOC_ASSIGN_DEVICE :
+	    NVMM_IOC_UNASSIGN_DEVICE, &args) == -1 ? errno : 0;
+}
+
+static int
+pt_lookup(int fd, nvmm_machid_t machid, gpaddr_t gpa,
+    struct nvmm_ioc_debug_pt *args)
+{
+	memset(args, 0, sizeof(*args));
+	args->machid = machid;
+	args->gpa = gpa;
+	return ioctl(fd, NVMM_IOC_DEBUG_PT, args) == -1 ? errno : 0;
+}
+
+/* npages from gpa: in the domain at the guest's own page, or not at all. */
+static void
+pt_check_range(int fd, nvmm_machid_t machid, gpaddr_t gpa, int npages,
+    bool mapped, const char *what)
+{
+	struct nvmm_ioc_debug_pt args;
+	int i, error, bad = 0;
+
+	for (i = 0; i < npages; i++) {
+		error = pt_lookup(fd, machid, gpa + i * getpagesize(), &args);
+		if (error != 0) {
+			check(false, "%s: debug ioctl: %s", what,
+			    strerror(error));
+			return;
+		}
+		if (mapped ? (args.iommu_error != 0 || args.ept_hpa == 0 ||
+		    args.iommu_hpa != args.ept_hpa) :
+		    args.iommu_error != ENOENT) {
+			if (bad++ == 0)
+				check(false, "%s: page %d: iommu %#jx (%s), "
+				    "guest %#jx", what, i,
+				    (uintmax_t)args.iommu_hpa,
+				    args.iommu_error ?
+				    strerror(args.iommu_error) : "mapped",
+				    (uintmax_t)args.ept_hpa);
+		}
+	}
+}
+
+static void
+pt_check_counters(u_int domains, u_long pages, const char *what)
+{
+	u_int d = sysctl_uint("hw.nvmm.pt.domains");
+	u_long p = sysctl_ulong("hw.nvmm.pt.pages");
+
+	check(d == domains && p == pages, "%s: domains %u pages %lu, "
+	    "expected %u and %lu", what, d, p, domains, pages);
+}
+
+static void
+test_pt(int fd, const char *device)
+{
+	struct nvmm_ioc_debug_pt args;
+	nvmm_machid_t machid, other;
+	size_t ps = getpagesize();
+	u_int d0;
+	u_long p0;
+	char *hva;
+	pid_t pid;
+	int error, status, i;
+
+	if (sscanf(device, "%u/%u/%u", &pt_bsf[0], &pt_bsf[1],
+	    &pt_bsf[2]) != 3)
+		errx(1, "pt: give the device as bus/slot/function");
+	if (sysctl_int("hw.nvmm.debug") != 1) {
+		check(false, "pt: needs a module built with -DNVMM_DEBUG");
+		return;
+	}
+	d0 = sysctl_uint("hw.nvmm.pt.domains");
+	p0 = sysctl_ulong("hw.nvmm.pt.pages");
+	printf("pt: device %s, ppt devices %d, domains %u, pages %lu\n",
+	    device, sysctl_int("hw.nvmm.ppt.devices"), d0, p0);
+
+	error = machine_create(fd, &machid);
+	check(error == 0, "pt: machine: %s", strerror(error));
+	if (error)
+		return;
+	hva = mmap(NULL, 16 * ps, PROT_READ | PROT_WRITE,
+	    MAP_ANON | MAP_PRIVATE, -1, 0);
+	if (hva == MAP_FAILED)
+		err(1, "mmap");
+	error = hva_map(fd, machid, hva, 16 * ps);
+	check(error == 0, "pt: hva_map: %s", strerror(error));
+	error = gpa_map(fd, machid, hva, 0x100000, 8 * ps,
+	    PROT_READ | PROT_WRITE);
+	check(error == 0, "pt: gpa_map rw: %s", strerror(error));
+	error = gpa_map(fd, machid, hva + 8 * ps, 0x200000, 4 * ps, PROT_READ);
+	check(error == 0, "pt: gpa_map ro: %s", strerror(error));
+
+	error = pt_lookup(fd, machid, 0x100000, &args);
+	check(error == 0 && args.iommu_error == ENXIO,
+	    "pt: before assign: expected no domain, got %s",
+	    error ? strerror(error) : strerror(args.iommu_error));
+
+	error = pt_assign(fd, machid, true);
+	check(error == 0, "pt: assign %s: %s", device, strerror(error));
+	if (error) {
+		machine_destroy(fd, machid);
+		return;
+	}
+	pt_check_counters(d0 + 1, p0 + 12, "pt: after assign");
+	pt_check_range(fd, machid, 0x100000, 8, true, "pt: rw range");
+	pt_check_range(fd, machid, 0x200000, 4, true, "pt: ro range");
+	pt_check_range(fd, machid, 0x300000, 4, false, "pt: hole");
+
+	/* The host writes, the pages do not move. */
+	for (i = 0; i < 8; i++)
+		hva[i * ps] = (char)i;
+	pt_check_range(fd, machid, 0x100000, 8, true, "pt: after host writes");
+
+	error = machine_create(fd, &other);
+	check(error == 0, "pt: second machine: %s", strerror(error));
+	error = pt_assign(fd, other, true);
+	check(error == EBUSY, "pt: device of another machine: expected "
+	    "EBUSY, got %s", error ? strerror(error) : "success");
+	error = pt_assign(fd, machid, true);
+	check(error == EBUSY, "pt: assigned twice: expected EBUSY, got %s",
+	    error ? strerror(error) : "success");
+	machine_destroy(fd, other);
+
+	error = gpa_unmap(fd, machid, 0x200000, 4 * ps);
+	check(error == 0, "pt: gpa_unmap: %s", strerror(error));
+	pt_check_range(fd, machid, 0x200000, 4, false, "pt: unmapped range");
+	pt_check_counters(d0 + 1, p0 + 8, "pt: after gpa_unmap");
+
+	error = gpa_map(fd, machid, hva + 12 * ps, 0x400000, 4 * ps,
+	    PROT_READ | PROT_WRITE);
+	check(error == 0, "pt: gpa_map new: %s", strerror(error));
+	pt_check_range(fd, machid, 0x400000, 4, true, "pt: new range");
+	pt_check_counters(d0 + 1, p0 + 12, "pt: after gpa_map");
+
+	/* A fixed mapping over two pages of the first range. */
+	error = gpa_map(fd, machid, hva + 12 * ps, 0x100000, 2 * ps,
+	    PROT_READ | PROT_WRITE);
+	check(error == 0, "pt: gpa_map over: %s", strerror(error));
+	pt_check_range(fd, machid, 0x100000, 8, true, "pt: replaced range");
+	for (i = 0; i < 2; i++) {
+		struct nvmm_ioc_debug_pt a, b;
+
+		pt_lookup(fd, machid, 0x100000 + i * ps, &a);
+		pt_lookup(fd, machid, 0x400000 + i * ps, &b);
+		check(a.iommu_hpa == b.iommu_hpa && a.iommu_hpa != 0,
+		    "pt: replaced page %d: %#jx, expected %#jx", i,
+		    (uintmax_t)a.iommu_hpa, (uintmax_t)b.iommu_hpa);
+	}
+	pt_check_counters(d0 + 1, p0 + 12, "pt: after gpa_map over");
+
+	error = pt_assign(fd, machid, false);
+	check(error == 0, "pt: unassign: %s", strerror(error));
+	pt_check_counters(d0, p0, "pt: after unassign");
+	error = pt_lookup(fd, machid, 0x100000, &args);
+	check(error == 0 && args.iommu_error == ENXIO,
+	    "pt: after unassign: expected no domain");
+	error = pt_assign(fd, machid, false);
+	check(error == EBUSY || error == ENOENT, "pt: unassign twice: "
+	    "expected an error, got %s", error ? strerror(error) : "success");
+
+	error = pt_assign(fd, machid, true);
+	check(error == 0, "pt: assign again: %s", strerror(error));
+	pt_check_range(fd, machid, 0x100000, 8, true, "pt: assign again");
+	error = machine_destroy(fd, machid);
+	check(error == 0, "pt: destroy with a device: %s", strerror(error));
+	pt_check_counters(d0, p0, "pt: after destroy");
+
+	pid = fork();
+	if (pid == -1)
+		err(1, "fork");
+	if (pid == 0) {
+		int cfd = open_nvmm();
+		nvmm_machid_t cm;
+		char *ch;
+
+		ch = mmap(NULL, 4 * ps, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (ch == MAP_FAILED || machine_create(cfd, &cm) != 0 ||
+		    hva_map(cfd, cm, ch, 4 * ps) != 0 ||
+		    gpa_map(cfd, cm, ch, 0, 4 * ps, PROT_READ | PROT_WRITE) != 0)
+			_exit(2);
+		_exit(pt_assign(cfd, cm, true) == 0 ? 0 : 3);
+	}
+	if (waitpid(pid, &status, 0) == -1)
+		err(1, "waitpid");
+	check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "pt: child with a device: status %d", status);
+	pt_check_counters(d0, p0, "pt: after the owner exited");
+
+	error = machine_create(fd, &machid);
+	check(error == 0, "pt: last machine: %s", strerror(error));
+	error = pt_assign(fd, machid, true);
+	check(error == 0, "pt: device free again: %s", strerror(error));
+	error = pt_assign(fd, machid, false);
+	check(error == 0, "pt: last unassign: %s", strerror(error));
+	pt_bsf[0] = pt_bsf[1] = pt_bsf[2] = 0;
+	error = pt_assign(fd, machid, true);
+	check(error == ENOENT, "pt: device not claimed by ppt: expected "
+	    "ENOENT, got %s", error ? strerror(error) : "success");
+	machine_destroy(fd, machid);
+	munmap(hva, 16 * ps);
+	pt_check_counters(d0, p0, "pt: at the end");
+	printf("pt: domains %u, pages %lu\n",
+	    sysctl_uint("hw.nvmm.pt.domains"),
+	    sysctl_ulong("hw.nvmm.pt.pages"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2078,6 +2324,16 @@ main(int argc, char **argv)
 
 	only_run = argc > 1 && strcmp(argv[1], "run") == 0;
 	only_base = argc > 1 && strcmp(argv[1], "base") == 0;
+	if (argc > 2 && strcmp(argv[1], "pt") == 0) {
+		setvbuf(stdout, NULL, _IOLBF, 0);
+		fd = open_nvmm();
+		get_counters(&base);
+		test_pt(fd, argv[2]);
+		close(fd);
+		check_counters("pt");
+		printf("%s\n", nfail ? "FAILED" : "OK");
+		return nfail ? 1 : 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "iommu") == 0) {
 		setvbuf(stdout, NULL, _IOLBF, 0);
 		fd = open_nvmm();

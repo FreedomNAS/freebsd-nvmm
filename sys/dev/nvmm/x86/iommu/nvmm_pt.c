@@ -42,8 +42,13 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
+#include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/priv.h>
+#include <sys/proc.h>
 #include <sys/rwlock.h>
+#include <sys/sx.h>
+#include <sys/sysctl.h>
 #include <sys/pctrie.h>
 #include <sys/sglist.h>
 
@@ -63,12 +68,35 @@
 #include <dev/nvmm/nvmm.h>
 #include <dev/nvmm/nvmm_os.h>
 #include <dev/nvmm/nvmm_internal.h>
+#ifdef NVMM_DEBUG
+#include <dev/nvmm/nvmm_debug.h>
+#endif
 
 #include "iommu.h"
 #include "ppt.h"
 #include "nvmm_pt.h"
 
 static volatile bool nvmm_pt_loaded;
+
+static MALLOC_DEFINE(M_NVMM_PT, "nvmm_pt", "nvmm PCI passthrough");
+
+/*
+ * Serializes everything that changes a machine's IOMMU domain: device
+ * assignment, and guest memory mapped or unmapped while a domain exists.
+ * Taken after the machine's lock.
+ */
+static struct sx nvmm_pt_sx;
+SX_SYSINIT(nvmm_pt_sx, &nvmm_pt_sx, "nvmm passthrough");
+
+SYSCTL_DECL(_hw_nvmm);
+static SYSCTL_NODE(_hw_nvmm, OID_AUTO, pt, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "nvmm PCI passthrough");
+static u_int nvmm_pt_ndomains;
+SYSCTL_UINT(_hw_nvmm_pt, OID_AUTO, domains, CTLFLAG_RD, &nvmm_pt_ndomains, 0,
+    "Machines with an IOMMU domain");
+static u_long nvmm_pt_npages;
+SYSCTL_ULONG(_hw_nvmm_pt, OID_AUTO, pages, CTLFLAG_RD, &nvmm_pt_npages, 0,
+    "Guest pages mapped in the machines' IOMMU domains");
 
 bool
 nvmm_pt_is_intel(void)
@@ -212,12 +240,270 @@ nvmm_pt_unmap_mmio(struct nvmm_machine *mach, vm_paddr_t gpa, size_t len)
 	return (0);
 }
 
-/* P2 adds the IOMMU domain teardown once the last device is gone. */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * The guest RAM in [start, end): the machine's vmspace entries clipped to
+ * the range, without the BARs of assigned devices (OBJT_SG). Every entry
+ * comes from one NVMM_IOC_GPA_MAP, so a range is one entry and wired as a
+ * whole or not at all.
+ */
+struct pt_range {
+	vm_offset_t	start;
+	vm_offset_t	end;
+	bool		wired;
+};
+
+static struct pt_range *
+pt_ram_ranges(struct nvmm_machine *mach, vm_offset_t start, vm_offset_t end,
+    int *countp)
+{
+	vm_map_t map = &mach->vm->vm_map;
+	vm_map_entry_t entry;
+	struct pt_range *r = NULL;
+	int count, max = 0;
+
+	for (;;) {
+		count = 0;
+		vm_map_lock_read(map);
+		VM_MAP_ENTRY_FOREACH(entry, map) {
+			if (entry->end <= start || entry->start >= end)
+				continue;
+			if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0 ||
+			    entry->object.vm_object == NULL ||
+			    entry->object.vm_object->type == OBJT_SG)
+				continue;
+			if (count < max) {
+				r[count].start = MAX(entry->start, start);
+				r[count].end = MIN(entry->end, end);
+				r[count].wired = entry->wired_count != 0;
+			}
+			count++;
+		}
+		vm_map_unlock_read(map);
+		if (count <= max)
+			break;
+		free(r, M_NVMM_PT);
+		max = count;
+		r = malloc(max * sizeof(*r), M_NVMM_PT, M_WAITOK);
+	}
+	*countp = count;
+	return (r);
+}
+
+/*
+ * Take the guest RAM in [start, end) out of the machine's domain, then
+ * unwire it. Only mapped pages are removed: amdvi_set_pt() would follow an
+ * empty directory entry to physical page 0.
+ */
+static void
+pt_release(struct nvmm_machine *mach, vm_offset_t start, vm_offset_t end)
+{
+	vm_map_t map = &mach->vm->vm_map;
+	struct pt_range *r;
+	vm_paddr_t hpa;
+	vm_offset_t gpa;
+	int i, count;
+
+	sx_assert(&nvmm_pt_sx, SA_XLOCKED);
+	r = pt_ram_ranges(mach, start, end, &count);
+	for (i = 0; i < count; i++) {
+		for (gpa = r[i].start; gpa < r[i].end; gpa += PAGE_SIZE) {
+			if (iommu_lookup(mach->iommu, gpa, &hpa) != 0)
+				continue;
+			iommu_remove_mapping(mach->iommu, gpa, PAGE_SIZE);
+			atomic_subtract_long(&nvmm_pt_npages, 1);
+		}
+	}
+	iommu_invalidate_tlb(mach->iommu);
+	for (i = 0; i < count; i++) {
+		if (r[i].wired)
+			(void)vm_map_unwire(map, r[i].start, r[i].end,
+			    VM_MAP_WIRE_SYSTEM | VM_MAP_WIRE_NOHOLES);
+	}
+	free(r, M_NVMM_PT);
+}
+
+/*
+ * Wire the guest RAM in [start, end) and map it in the machine's domain,
+ * gpa to the host page the guest's own pmap uses. System wiring: guest RAM
+ * is not counted against vm.max_user_wired, as a whole guest is wired.
+ */
+static int
+pt_acquire(struct nvmm_machine *mach, vm_offset_t start, vm_offset_t end)
+{
+	vm_map_t map = &mach->vm->vm_map;
+	pmap_t pmap = vmspace_pmap(mach->vm);
+	struct pt_range *r;
+	vm_paddr_t hpa, cur;
+	vm_offset_t gpa;
+	int i, count, error, rv;
+
+	sx_assert(&nvmm_pt_sx, SA_XLOCKED);
+	error = 0;
+	r = pt_ram_ranges(mach, start, end, &count);
+	for (i = 0; i < count && error == 0; i++) {
+		if (!r[i].wired) {
+			rv = vm_map_wire(map, r[i].start, r[i].end,
+			    VM_MAP_WIRE_SYSTEM | VM_MAP_WIRE_NOHOLES);
+			if (rv != KERN_SUCCESS) {
+				error = vm_mmap_to_errno(rv);
+				break;
+			}
+		}
+		for (gpa = r[i].start; gpa < r[i].end; gpa += PAGE_SIZE) {
+			hpa = pmap_extract(pmap, gpa);
+			if (hpa == 0) {
+				error = EFAULT;
+				break;
+			}
+			if (iommu_lookup(mach->iommu, gpa, &cur) == 0) {
+				if (cur == hpa)
+					continue;
+				iommu_remove_mapping(mach->iommu, gpa,
+				    PAGE_SIZE);
+				atomic_subtract_long(&nvmm_pt_npages, 1);
+			}
+			error = iommu_create_mapping(mach->iommu, gpa, hpa,
+			    PAGE_SIZE);
+			if (error != 0)
+				break;
+			atomic_add_long(&nvmm_pt_npages, 1);
+		}
+	}
+	free(r, M_NVMM_PT);
+	if (error != 0)
+		pt_release(mach, start, end);
+	else
+		iommu_invalidate_tlb(mach->iommu);
+	return (error);
+}
+
+static void
+pt_domain_free(struct nvmm_machine *mach)
+{
+	iommu_destroy_domain(mach->iommu);
+	mach->iommu = NULL;
+	atomic_subtract_int(&nvmm_pt_ndomains, 1);
+}
+
+/* The last device is gone: memory out of the domain, unwired, no domain. */
+static void
+pt_teardown(struct nvmm_machine *mach)
+{
+	pt_release(mach, mach->gpa_begin, mach->gpa_end);
+	pt_domain_free(mach);
+}
+
+/*
+ * NVMM_IOC_GPA_MAP and NVMM_IOC_GPA_UNMAP, under the machine's lock:
+ * nvmm_pt_gpa_lock() says whether the machine has a domain. With one, the
+ * caller releases the range before it changes the vmspace (a fixed mapping
+ * replaces what was there, and the IOMMU must stop pointing at those
+ * pages first) and acquires it again after a new mapping.
+ */
+bool
+nvmm_pt_gpa_lock(struct nvmm_machine *mach)
+{
+	sx_xlock(&nvmm_pt_sx);
+	return (mach->iommu != NULL);
+}
+
+void
+nvmm_pt_gpa_unlock(void)
+{
+	sx_xunlock(&nvmm_pt_sx);
+}
+
+void
+nvmm_pt_gpa_release(struct nvmm_machine *mach, vm_offset_t start,
+    vm_offset_t end)
+{
+	pt_release(mach, start, end);
+}
+
+int
+nvmm_pt_gpa_acquire(struct nvmm_machine *mach, vm_offset_t start,
+    vm_offset_t end)
+{
+	return (pt_acquire(mach, start, end));
+}
+
+/* NVMM_IOC_ASSIGN_DEVICE, under the machine's lock as writer. */
+int
+nvmm_pt_assign(struct nvmm_machine *mach, int bus, int slot, int func)
+{
+	bool first;
+	int error;
+
+	error = priv_check(curthread, PRIV_DRIVER);
+	if (error != 0)
+		return (error);
+
+	sx_xlock(&nvmm_pt_sx);
+	first = mach->iommu == NULL;
+	if (first) {
+		mach->iommu = iommu_create_domain(mach->gpa_end);
+		if (mach->iommu == NULL) {
+			error = ENXIO;
+			goto out;
+		}
+		atomic_add_int(&nvmm_pt_ndomains, 1);
+	}
+	error = ppt_assign_device(mach, bus, slot, func);
+	if (error == 0 && first) {
+		error = pt_acquire(mach, mach->gpa_begin, mach->gpa_end);
+		if (error != 0)
+			(void)ppt_unassign_device(mach, bus, slot, func);
+	}
+	if (error != 0 && first)
+		pt_domain_free(mach);
+out:
+	sx_xunlock(&nvmm_pt_sx);
+	return (error);
+}
+
+/* nvmm_pt_sx held: from NVMM_IOC_UNASSIGN_DEVICE and ppt_unassign_all(). */
 int
 nvmm_pt_unassign_device(struct nvmm_machine *mach, int bus, int slot,
     int func)
 {
-	return (ppt_unassign_device(mach, bus, slot, func));
+	int error;
+
+	sx_assert(&nvmm_pt_sx, SA_XLOCKED);
+	error = ppt_unassign_device(mach, bus, slot, func);
+	if (error == 0 && mach->iommu != NULL &&
+	    ppt_assigned_devices(mach) == 0)
+		pt_teardown(mach);
+	return (error);
+}
+
+/* NVMM_IOC_UNASSIGN_DEVICE, under the machine's lock as writer. */
+int
+nvmm_pt_unassign(struct nvmm_machine *mach, int bus, int slot, int func)
+{
+	int error;
+
+	sx_xlock(&nvmm_pt_sx);
+	error = nvmm_pt_unassign_device(mach, bus, slot, func);
+	sx_xunlock(&nvmm_pt_sx);
+	return (error);
+}
+
+/*
+ * A machine goes away (destroy or its owner's exit), under its lock as
+ * writer: give its devices back, reset, before its memory is freed.
+ */
+void
+nvmm_pt_machine_destroy(struct nvmm_machine *mach)
+{
+	if (mach->iommu == NULL)
+		return;
+	sx_xlock(&nvmm_pt_sx);
+	ppt_unassign_all(mach);
+	if (mach->iommu != NULL)
+		pt_teardown(mach);
+	sx_xunlock(&nvmm_pt_sx);
 }
 
 /* P4: signal the eventfd QEMU gave for this vector. */
@@ -244,5 +530,24 @@ nvmm_pt_debug_iommu(void)
 		return (ENXIO);
 	iommu_destroy_domain(dom);
 	return (0);
+}
+
+/* Test-only (NVMM_IOC_DEBUG_PT, phase P2), under the machine's lock. */
+void
+nvmm_pt_debug_gpa(struct nvmm_machine *mach, struct nvmm_ioc_debug_pt *args)
+{
+	vm_paddr_t hpa;
+
+	sx_xlock(&nvmm_pt_sx);
+	args->ept_hpa = pmap_extract(vmspace_pmap(mach->vm), args->gpa);
+	args->iommu_hpa = 0;
+	if (mach->iommu == NULL) {
+		args->iommu_error = ENXIO;
+	} else {
+		args->iommu_error = iommu_lookup(mach->iommu, args->gpa, &hpa);
+		if (args->iommu_error == 0)
+			args->iommu_hpa = hpa;
+	}
+	sx_xunlock(&nvmm_pt_sx);
 }
 #endif

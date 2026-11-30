@@ -764,6 +764,34 @@ vtd_destroy_domain(void *arg)
 	free(dom, M_VTD);
 }
 
+/* nvmm: walk the domain's page table, read only. */
+static int
+vtd_lookup(void *arg, vm_paddr_t gpa, vm_paddr_t *hpa)
+{
+	struct domain *dom;
+	uint64_t *ptp, pte, mask;
+	int nlevels, shift;
+
+	dom = arg;
+	if (gpa >= dom->maxaddr)
+		return (ENOENT);
+	ptp = dom->ptp;
+	nlevels = dom->pt_levels;
+	while (--nlevels >= 0) {
+		shift = 12 + nlevels * 9;
+		pte = ptp[(gpa >> shift) & 0x1FF];
+		if ((pte & (VTD_PTE_RD | VTD_PTE_WR)) == 0)
+			return (ENOENT);
+		if (nlevels == 0 || (pte & VTD_PTE_SUPERPAGE) != 0) {
+			mask = (1UL << shift) - 1;
+			*hpa = ((pte & VTD_PTE_ADDR_M) & ~mask) | (gpa & mask);
+			return (0);
+		}
+		ptp = (uint64_t *)PHYS_TO_DMAP(pte & VTD_PTE_ADDR_M);
+	}
+	return (ENOENT);
+}
+
 const struct iommu_ops iommu_ops_intel = {
 	.init = vtd_init,
 	.cleanup = vtd_cleanup,
@@ -776,4 +804,5 @@ const struct iommu_ops iommu_ops_intel = {
 	.add_device = vtd_add_device,
 	.remove_device = vtd_remove_device,
 	.invalidate_tlb = vtd_invalidate_tlb,
+	.lookup = vtd_lookup,
 };

@@ -155,4 +155,20 @@ struct nvmm_ioc_ctl {
 #define NVMM_IOC_HVA_UNMAP		_IOW ('N', 14, struct nvmm_ioc_hva_unmap)
 #define NVMM_IOC_CTL			_IOW ('N', 20, struct nvmm_ioc_ctl)
 
+/*
+ * FreeBSD extension, PCI passthrough (PORTING.md section 16): give a
+ * machine a PCI device that the ppt driver claimed (pptdevs), and take it
+ * back. The first device puts the machine's memory in an IOMMU domain.
+ * Needs PRIV_DRIVER.
+ */
+struct nvmm_ioc_assign_device {
+	nvmm_machid_t machid;
+	uint32_t bus;
+	uint32_t slot;
+	uint32_t func;
+};
+
+#define NVMM_IOC_ASSIGN_DEVICE		_IOW ('N', 40, struct nvmm_ioc_assign_device)
+#define NVMM_IOC_UNASSIGN_DEVICE	_IOW ('N', 41, struct nvmm_ioc_assign_device)
+
 #endif /* _NVMM_IOCTL_H_ */

@@ -42,6 +42,8 @@ typedef int (*iommu_remove_mapping_t)(void *domain, vm_paddr_t gpa,
 typedef int (*iommu_add_device_t)(void *domain, device_t dev, uint16_t rid);
 typedef int (*iommu_remove_device_t)(void *dom, device_t dev, uint16_t rid);
 typedef int (*iommu_invalidate_tlb_t)(void *dom);
+/* nvmm: the host address a domain maps gpa to, ENOENT when unmapped. */
+typedef int (*iommu_lookup_t)(void *dom, vm_paddr_t gpa, vm_paddr_t *hpa);
 
 struct iommu_ops {
 	iommu_init_func_t	init;		/* module wide */
@@ -56,6 +58,7 @@ struct iommu_ops {
 	iommu_add_device_t	add_device;
 	iommu_remove_device_t	remove_device;
 	iommu_invalidate_tlb_t	invalidate_tlb;
+	iommu_lookup_t		lookup;		/* nvmm */
 };
 
 extern const struct iommu_ops iommu_ops_intel;
@@ -71,4 +74,5 @@ int	iommu_remove_mapping(void *dom, vm_paddr_t gpa, size_t len);
 int	iommu_add_device(void *dom, device_t dev, uint16_t rid);
 int	iommu_remove_device(void *dom, device_t dev, uint16_t rid);
 int	iommu_invalidate_tlb(void *domain);
+int	iommu_lookup(void *dom, vm_paddr_t gpa, vm_paddr_t *hpa);
 #endif

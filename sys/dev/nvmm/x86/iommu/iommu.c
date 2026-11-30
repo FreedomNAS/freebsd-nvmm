@@ -367,3 +367,12 @@ iommu_invalidate_tlb(void *domain)
 
 	return (IOMMU_INVALIDATE_TLB(domain));
 }
+
+int
+iommu_lookup(void *dom, vm_paddr_t gpa, vm_paddr_t *hpa)
+{
+
+	if (ops != NULL && iommu_avail && ops->lookup != NULL)
+		return ((*ops->lookup)(dom, gpa, hpa));
+	return (EOPNOTSUPP);
+}
