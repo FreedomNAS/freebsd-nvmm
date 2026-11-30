@@ -1313,6 +1313,30 @@ nvmm_map_bar(struct nvmm_owner *owner, struct nvmm_ioc_map_bar *args,
 	return error;
 }
 
+static int
+nvmm_pt_interrupts(struct nvmm_owner *owner, unsigned long cmd, void *data)
+{
+	struct nvmm_ioc_assign_device *dev = data;
+	struct nvmm_machine *mach;
+	int error;
+
+	/* All three requests start with machid, bus, slot, func. */
+	if (dev->bus > 255 || dev->slot > 31 || dev->func > 7)
+		return EINVAL;
+	error = nvmm_machine_get(owner, dev->machid, &mach, false);
+	if (error)
+		return error;
+	if (cmd == NVMM_IOC_SETUP_MSI)
+		error = nvmm_pt_setup_msi(mach, data);
+	else if (cmd == NVMM_IOC_SETUP_MSIX)
+		error = nvmm_pt_setup_msix(mach, data);
+	else
+		error = nvmm_pt_disable_msix(mach, dev->bus, dev->slot,
+		    dev->func);
+	nvmm_machine_put(mach);
+	return error;
+}
+
 #ifdef NVMM_DEBUG
 static int
 nvmm_debug_pt(struct nvmm_owner *owner, struct nvmm_ioc_debug_pt *args)
@@ -1380,6 +1404,10 @@ nvmm_ioctl_internal(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		return nvmm_map_bar(owner, data, true);
 	case NVMM_IOC_UNMAP_BAR:
 		return nvmm_map_bar(owner, data, false);
+	case NVMM_IOC_SETUP_MSI:
+	case NVMM_IOC_SETUP_MSIX:
+	case NVMM_IOC_DISABLE_MSIX:
+		return nvmm_pt_interrupts(owner, cmd, data);
 #endif
 #ifdef NVMM_DEBUG
 	case NVMM_IOC_DEBUG_GPA:

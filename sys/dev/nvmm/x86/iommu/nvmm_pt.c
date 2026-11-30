@@ -49,6 +49,9 @@
 #include <sys/rwlock.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
+#include <sys/capsicum.h>
+#include <sys/file.h>
+#include <sys/eventfd.h>
 #include <sys/pctrie.h>
 #include <sys/sglist.h>
 
@@ -61,6 +64,8 @@
 #include <vm/vm_pager.h>
 #include <vm/vm_extern.h>
 
+#include <dev/pci/pcireg.h>
+
 #include <machine/cputypes.h>
 #include <machine/md_var.h>
 #include <machine/specialreg.h>
@@ -68,6 +73,7 @@
 #include <dev/nvmm/nvmm.h>
 #include <dev/nvmm/nvmm_os.h>
 #include <dev/nvmm/nvmm_internal.h>
+#include <dev/nvmm/nvmm_ioctl.h>
 #ifdef NVMM_DEBUG
 #include <dev/nvmm/nvmm_debug.h>
 #endif
@@ -524,11 +530,81 @@ nvmm_pt_machine_destroy(struct nvmm_machine *mach)
 	sx_xunlock(&nvmm_pt_sx);
 }
 
-/* P4: signal the eventfd QEMU gave for this vector. */
-void
-nvmm_pt_intr_msi(struct nvmm_machine *mach __unused, uint64_t addr __unused,
-    uint64_t msg __unused)
+/* A file descriptor of the calling process that must be an eventfd. */
+static int
+pt_eventfd(int fd, struct eventfd **efdp)
 {
+	struct thread *td = curthread;
+	struct file *fp;
+	int error;
+
+	error = fget(td, fd, &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	*efdp = eventfd_get(fp);
+	fdrop(fp, td);
+	return (*efdp == NULL ? EINVAL : 0);
+}
+
+/* NVMM_IOC_SETUP_MSI, under the machine's lock. */
+int
+nvmm_pt_setup_msi(struct nvmm_machine *mach, struct nvmm_ioc_setup_msi *args)
+{
+	struct eventfd *efds[NVMM_PT_MAX_MSI];
+	int i, error;
+
+	if (args->count > NVMM_PT_MAX_MSI)
+		return (EINVAL);
+	memset(efds, 0, sizeof(efds));
+	error = 0;
+	for (i = 0; i < (int)args->count && error == 0; i++)
+		error = pt_eventfd(args->fds[i], &efds[i]);
+	if (error == 0) {
+		sx_xlock(&nvmm_pt_sx);
+		error = ppt_setup_msi(mach, args->bus, args->slot, args->func,
+		    efds, args->count);
+		sx_xunlock(&nvmm_pt_sx);
+	}
+	/* What ppt did not take. */
+	for (i = 0; i < NVMM_PT_MAX_MSI; i++) {
+		if (efds[i] != NULL)
+			eventfd_put(efds[i]);
+	}
+	return (error);
+}
+
+/* NVMM_IOC_SETUP_MSIX, under the machine's lock. */
+int
+nvmm_pt_setup_msix(struct nvmm_machine *mach,
+    struct nvmm_ioc_setup_msix *args)
+{
+	struct eventfd *efd = NULL;
+	int error;
+
+	if (!args->masked) {
+		error = pt_eventfd(args->fd, &efd);
+		if (error != 0)
+			return (error);
+	}
+	sx_xlock(&nvmm_pt_sx);
+	error = ppt_setup_msix(mach, args->bus, args->slot, args->func,
+	    args->index, &efd, args->masked ? PCIM_MSIX_VCTRL_MASK : 0);
+	sx_xunlock(&nvmm_pt_sx);
+	if (efd != NULL)
+		eventfd_put(efd);
+	return (error);
+}
+
+/* NVMM_IOC_DISABLE_MSIX, under the machine's lock. */
+int
+nvmm_pt_disable_msix(struct nvmm_machine *mach, int bus, int slot, int func)
+{
+	int error;
+
+	sx_xlock(&nvmm_pt_sx);
+	error = ppt_disable_msix(mach, bus, slot, func);
+	sx_xunlock(&nvmm_pt_sx);
+	return (error);
 }
 
 #ifdef NVMM_DEBUG

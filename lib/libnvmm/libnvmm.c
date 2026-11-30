@@ -560,6 +560,52 @@ nvmm_unmap_bar(struct nvmm_machine *mach, unsigned bus, unsigned slot,
 	return __bar_ioctl(mach, NVMM_IOC_UNMAP_BAR, bus, slot, func, gpa, 0,
 	    size);
 }
+
+int
+nvmm_setup_msi(struct nvmm_machine *mach, unsigned bus, unsigned slot,
+    unsigned func, unsigned count, const int *fds)
+{
+	struct nvmm_ioc_setup_msi args;
+	unsigned i;
+
+	if (count > NVMM_PT_MAX_MSI) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.bus = bus;
+	args.slot = slot;
+	args.func = func;
+	args.count = count;
+	for (i = 0; i < count; i++)
+		args.fds[i] = fds[i];
+	return ioctl(nvmm_fd, NVMM_IOC_SETUP_MSI, &args) == -1 ? -1 : 0;
+}
+
+int
+nvmm_setup_msix(struct nvmm_machine *mach, unsigned bus, unsigned slot,
+    unsigned func, unsigned index, int fd, bool masked)
+{
+	struct nvmm_ioc_setup_msix args;
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.bus = bus;
+	args.slot = slot;
+	args.func = func;
+	args.index = index;
+	args.fd = fd;
+	args.masked = masked;
+	return ioctl(nvmm_fd, NVMM_IOC_SETUP_MSIX, &args) == -1 ? -1 : 0;
+}
+
+int
+nvmm_disable_msix(struct nvmm_machine *mach, unsigned bus, unsigned slot,
+    unsigned func)
+{
+	return __device_ioctl(mach, NVMM_IOC_DISABLE_MSIX, bus, slot, func);
+}
 #endif
 
 int

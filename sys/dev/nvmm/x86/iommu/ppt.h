@@ -34,10 +34,11 @@ int	ppt_map_mmio(struct nvmm_machine *vm, int bus, int slot, int func,
 		     vm_paddr_t gpa, size_t len, vm_paddr_t hpa);
 int	ppt_unmap_mmio(struct nvmm_machine *vm, int bus, int slot, int func,
 		       vm_paddr_t gpa, size_t len);
+struct eventfd;
 int	ppt_setup_msi(struct nvmm_machine *vm, int bus, int slot, int func,
-		      uint64_t addr, uint64_t msg, int numvec);
+		      struct eventfd **efds, int numvec);
 int	ppt_setup_msix(struct nvmm_machine *vm, int bus, int slot, int func,
-		int idx, uint64_t addr, uint64_t msg, uint32_t vector_control);
+		int idx, struct eventfd **efdp, uint32_t vector_control);
 int	ppt_disable_msix(struct nvmm_machine *vm, int bus, int slot, int func);
 int	ppt_assigned_devices(struct nvmm_machine *vm);
 bool	ppt_is_mmio(struct nvmm_machine *vm, vm_paddr_t gpa);

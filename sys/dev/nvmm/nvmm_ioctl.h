@@ -189,4 +189,34 @@ struct nvmm_ioc_map_bar {
 #define NVMM_IOC_MAP_BAR		_IOW ('N', 42, struct nvmm_ioc_map_bar)
 #define NVMM_IOC_UNMAP_BAR		_IOW ('N', 43, struct nvmm_ioc_map_bar)
 
+/*
+ * Interrupts of an assigned device: each host vector signals an eventfd
+ * that QEMU turns into the guest's MSI. MSI takes all its vectors at once
+ * (count 0 turns it off); MSI-X one table entry at a time, masked or not.
+ */
+#define NVMM_PT_MAX_MSI		32
+
+struct nvmm_ioc_setup_msi {
+	nvmm_machid_t machid;
+	uint32_t bus;
+	uint32_t slot;
+	uint32_t func;
+	uint32_t count;
+	int32_t fds[NVMM_PT_MAX_MSI];
+};
+
+struct nvmm_ioc_setup_msix {
+	nvmm_machid_t machid;
+	uint32_t bus;
+	uint32_t slot;
+	uint32_t func;
+	uint32_t index;
+	int32_t fd;
+	uint32_t masked;
+};
+
+#define NVMM_IOC_SETUP_MSI		_IOW ('N', 44, struct nvmm_ioc_setup_msi)
+#define NVMM_IOC_SETUP_MSIX		_IOW ('N', 45, struct nvmm_ioc_setup_msix)
+#define NVMM_IOC_DISABLE_MSIX		_IOW ('N', 46, struct nvmm_ioc_assign_device)
+
 #endif /* _NVMM_IOCTL_H_ */

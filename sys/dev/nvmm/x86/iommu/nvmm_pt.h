@@ -75,8 +75,14 @@ void		nvmm_pt_machine_destroy(struct nvmm_machine *mach);
 int		nvmm_pt_map_bar(struct nvmm_machine *mach, int bus, int slot,
 		    int func, vm_paddr_t gpa, vm_paddr_t hpa, size_t len,
 		    bool map);
-void		nvmm_pt_intr_msi(struct nvmm_machine *mach, uint64_t addr,
-		    uint64_t msg);
+struct nvmm_ioc_setup_msi;
+struct nvmm_ioc_setup_msix;
+int		nvmm_pt_setup_msi(struct nvmm_machine *mach,
+		    struct nvmm_ioc_setup_msi *args);
+int		nvmm_pt_setup_msix(struct nvmm_machine *mach,
+		    struct nvmm_ioc_setup_msix *args);
+int		nvmm_pt_disable_msix(struct nvmm_machine *mach, int bus,
+		    int slot, int func);
 
 #ifdef NVMM_DEBUG
 struct nvmm_ioc_debug_pt;

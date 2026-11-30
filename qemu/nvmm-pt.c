@@ -10,8 +10,10 @@
  * the guest's memory in an IOMMU domain when the device is assigned.
  *
  * Like bhyve's usr.sbin/bhyve/pci_passthru.c, in QEMU. MSI and MSI-X are
- * hidden from the guest until interrupts are delivered (FreeBSD NVMM
- * port, PORTING.md section 16, phase P4).
+ * QEMU's: the guest programs emulated capabilities and table, nvmm sets
+ * the host vectors up, and each host interrupt signals an eventfd that
+ * becomes the guest's MSI here. No legacy INTx. (FreeBSD NVMM port,
+ * PORTING.md section 16.)
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
@@ -24,6 +26,10 @@
 #include "qemu/range.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_device.h"
+#include "hw/pci/msi.h"
+#include "hw/pci/msix.h"
+#include "qemu/event_notifier.h"
+#include "qemu/main-loop.h"
 #include "hw/core/qdev-properties.h"
 #include "system/nvmm.h"
 
@@ -45,19 +51,41 @@ typedef struct NvmmPciBar {
     uint64_t size;
     pcibus_t mapped;        /* guest address nvmm maps it at */
     pcibus_t failed;        /* last address nvmm refused, not retried */
+    uint64_t hole_lo;       /* MSI-X table and PBA pages: always trapped */
+    uint64_t hole_hi;
     MemoryRegion mr;
 } NvmmPciBar;
+
+typedef struct NvmmPciVector {
+    NvmmPciState *s;
+    unsigned nr;
+    bool msix;
+    bool ready;             /* notifier initialized, fd handler set */
+    bool seen;              /* x-debug: first interrupt reported */
+    EventNotifier ev;
+} NvmmPciVector;
 
 struct NvmmPciState {
     PCIDevice parent_obj;
 
     char *host;             /* "bus:slot.function", hex, like vfio-pci */
+    bool debug;             /* x-debug: report interrupt set-up */
     unsigned bus, slot, func;
     int fd;                 /* /dev/pci */
     bool assigned;
     /* 1: the guest sees QEMU's copy of this config byte, not the device */
     uint8_t emulated[PCI_CONFIG_SPACE_SIZE];
     NvmmPciBar bars[PCI_ROM_SLOT];
+
+    uint8_t msi_cap;        /* config offsets, 0 when absent */
+    uint8_t msix_cap;
+    unsigned msi_on;        /* MSI vectors nvmm has set up */
+    bool msix_on;
+    NvmmPciVector msi[NVMM_PT_MAX_MSI];
+    unsigned msix_entries;
+    NvmmPciVector *msix;
+    int msix_table_bar, msix_pba_bar;
+    uint32_t msix_table_off, msix_pba_off;
 };
 
 static struct pcisel
@@ -140,6 +168,49 @@ static const MemoryRegionOps nvmm_pci_bar_ops = {
 };
 
 /*
+ * A BAR is mapped in at most two pieces, around the pages of the MSI-X
+ * table and PBA, which stay trapped so that QEMU emulates them.
+ */
+static bool
+nvmm_pci_bar_pieces(NvmmPciState *s, NvmmPciBar *bar, pcibus_t addr,
+                    bool map)
+{
+    struct nvmm_machine *mach = nvmm_pt_machine();
+    uint64_t off[2] = { 0, bar->hole_hi };
+    uint64_t len[2] = { bar->hole_lo, bar->size - bar->hole_hi };
+    int i, done = 0;
+
+    if (bar->hole_hi == 0) {
+        len[0] = bar->size;
+        len[1] = 0;
+    }
+    for (i = 0; i < 2; i++) {
+        if (len[i] == 0) {
+            continue;
+        }
+        if (map) {
+            if (nvmm_map_bar(mach, s->bus, s->slot, s->func, addr + off[i],
+                             bar->hpa + off[i], len[i]) == -1) {
+                int saved = errno;
+
+                if (done) {
+                    nvmm_unmap_bar(mach, s->bus, s->slot, s->func, addr,
+                                   len[0]);
+                }
+                errno = saved;
+                return false;
+            }
+            done++;
+        } else if (nvmm_unmap_bar(mach, s->bus, s->slot, s->func,
+                                  addr + off[i], len[i]) == -1) {
+            warn_report("%s: unmap BAR %d: %s", TYPE_NVMM_PCI, bar->nr,
+                        strerror(errno));
+        }
+    }
+    return true;
+}
+
+/*
  * Fast path: a page-aligned memory BAR is mapped by nvmm where the guest
  * placed it, so the guest reaches the device without exits. Called after
  * every config write, as the guest moves or enables BARs.
@@ -148,7 +219,6 @@ static void
 nvmm_pci_update_bars(NvmmPciState *s)
 {
     PCIDevice *pdev = PCI_DEVICE(s);
-    struct nvmm_machine *mach = nvmm_pt_machine();
     uint64_t page = qemu_real_host_page_size();
     pcibus_t addr;
     int i;
@@ -168,24 +238,196 @@ nvmm_pci_update_bars(NvmmPciState *s)
             continue;
         }
         if (bar->mapped != PCI_BAR_UNMAPPED) {
-            if (nvmm_unmap_bar(mach, s->bus, s->slot, s->func, bar->mapped,
-                               bar->size) == -1) {
-                warn_report("%s: unmap BAR %d: %s", TYPE_NVMM_PCI, i,
-                            strerror(errno));
-            }
+            nvmm_pci_bar_pieces(s, bar, bar->mapped, false);
             bar->mapped = PCI_BAR_UNMAPPED;
         }
         if (addr == PCI_BAR_UNMAPPED || addr == bar->failed) {
             continue;
         }
-        if (nvmm_map_bar(mach, s->bus, s->slot, s->func, addr, bar->hpa,
-                         bar->size) == -1) {
+        if (!nvmm_pci_bar_pieces(s, bar, addr, true)) {
             warn_report("%s: map BAR %d at 0x%" PRIx64 ": %s, trapping it",
                         TYPE_NVMM_PCI, i, (uint64_t)addr, strerror(errno));
             bar->failed = addr;
             continue;
         }
         bar->mapped = addr;
+    }
+}
+
+/* A host interrupt came through nvmm: the guest's MSI or MSI-X message. */
+static void
+nvmm_pci_vector_event(void *opaque)
+{
+    NvmmPciVector *v = opaque;
+    PCIDevice *pdev = PCI_DEVICE(v->s);
+
+    if (!event_notifier_test_and_clear(&v->ev)) {
+        return;
+    }
+    if (v->s->debug && !v->seen) {
+        v->seen = true;
+        info_report("%s: first %s interrupt on vector %u%s", TYPE_NVMM_PCI,
+                    v->msix ? "MSI-X" : "MSI", v->nr,
+                    v->msix && msix_is_masked(pdev, v->nr) ? " (masked)" : "");
+    }
+    if (v->msix) {
+        msix_notify(pdev, v->nr);
+    } else {
+        msi_notify(pdev, v->nr);
+    }
+}
+
+static int
+nvmm_pci_vector_ready(NvmmPciState *s, NvmmPciVector *v)
+{
+    int ret;
+
+    if (v->ready) {
+        return 0;
+    }
+    ret = event_notifier_init(&v->ev, 0);
+    if (ret < 0) {
+        return ret;
+    }
+    qemu_set_fd_handler(event_notifier_get_fd(&v->ev), nvmm_pci_vector_event,
+                        NULL, v);
+    v->ready = true;
+    return 0;
+}
+
+static void
+nvmm_pci_vector_free(NvmmPciVector *v)
+{
+    if (!v->ready) {
+        return;
+    }
+    qemu_set_fd_handler(event_notifier_get_fd(&v->ev), NULL, NULL, NULL);
+    event_notifier_cleanup(&v->ev);
+    v->ready = false;
+}
+
+/*
+ * MSI: the guest enables it, or changes how many vectors it uses; nvmm
+ * takes them all at once. The address and data stay in QEMU's copy.
+ */
+static void
+nvmm_pci_update_msi(NvmmPciState *s)
+{
+    PCIDevice *pdev = PCI_DEVICE(s);
+    unsigned want = msi_enabled(pdev) ? msi_nr_vectors_allocated(pdev) : 0;
+    int fds[NVMM_PT_MAX_MSI];
+    unsigned i;
+
+    want = MIN(want, NVMM_PT_MAX_MSI);
+    if (want == s->msi_on) {
+        return;
+    }
+    if (s->msi_on) {
+        nvmm_setup_msi(nvmm_pt_machine(), s->bus, s->slot, s->func, 0, NULL);
+        s->msi_on = 0;
+    }
+    if (want == 0) {
+        return;
+    }
+    for (i = 0; i < want; i++) {
+        if (nvmm_pci_vector_ready(s, &s->msi[i]) < 0) {
+            warn_report("%s: no eventfd for MSI %u", TYPE_NVMM_PCI, i);
+            return;
+        }
+        fds[i] = event_notifier_get_fd(&s->msi[i].ev);
+    }
+    if (nvmm_setup_msi(nvmm_pt_machine(), s->bus, s->slot, s->func, want,
+                       fds) == -1) {
+        warn_report("%s: MSI with %u vectors: %s", TYPE_NVMM_PCI, want,
+                    strerror(errno));
+        return;
+    }
+    s->msi_on = want;
+    if (s->debug) {
+        info_report("%s: MSI with %u vectors on", TYPE_NVMM_PCI, want);
+    }
+}
+
+static int
+nvmm_pci_msix_use(PCIDevice *pdev, unsigned int vector, MSIMessage msg)
+{
+    NvmmPciState *s = NVMM_PCI(pdev);
+    NvmmPciVector *v = &s->msix[vector];
+    int ret;
+
+    ret = nvmm_pci_vector_ready(s, v);
+    if (ret < 0) {
+        return ret;
+    }
+    if (nvmm_setup_msix(nvmm_pt_machine(), s->bus, s->slot, s->func, vector,
+                        event_notifier_get_fd(&v->ev), false) == -1) {
+        warn_report("%s: MSI-X vector %u: %s", TYPE_NVMM_PCI, vector,
+                    strerror(errno));
+        return -errno;
+    }
+    if (s->debug) {
+        info_report("%s: MSI-X vector %u on, address 0x%" PRIx64
+                    " data 0x%x", TYPE_NVMM_PCI, vector, msg.address,
+                    msg.data);
+    }
+    return 0;
+}
+
+static void
+nvmm_pci_msix_release(PCIDevice *pdev, unsigned int vector)
+{
+    NvmmPciState *s = NVMM_PCI(pdev);
+
+    nvmm_setup_msix(nvmm_pt_machine(), s->bus, s->slot, s->func, vector, -1,
+                    true);
+    if (s->debug) {
+        info_report("%s: MSI-X vector %u off", TYPE_NVMM_PCI, vector);
+    }
+}
+
+/*
+ * MSI-X: on enable QEMU calls back for every unmasked vector, and again as
+ * the guest masks and unmasks them; nvmm sets each host vector up.
+ */
+static void
+nvmm_pci_update_msix(NvmmPciState *s)
+{
+    PCIDevice *pdev = PCI_DEVICE(s);
+    bool want = msix_enabled(pdev);
+
+    if (want == s->msix_on) {
+        return;
+    }
+    if (s->debug) {
+        info_report("%s: MSI-X %s", TYPE_NVMM_PCI, want ? "enabled" : "disabled");
+    }
+    if (want) {
+        s->msix_on = true;
+        if (msix_set_vector_notifiers(pdev, nvmm_pci_msix_use,
+                                      nvmm_pci_msix_release, NULL) < 0) {
+            warn_report("%s: MSI-X vectors not set up", TYPE_NVMM_PCI);
+        }
+    } else {
+        msix_unset_vector_notifiers(pdev);
+        nvmm_disable_msix(nvmm_pt_machine(), s->bus, s->slot, s->func);
+        s->msix_on = false;
+    }
+}
+
+/* Device reset or exit: no host vectors, whatever QEMU's copy says. */
+static void
+nvmm_pci_stop_interrupts(NvmmPciState *s)
+{
+    PCIDevice *pdev = PCI_DEVICE(s);
+
+    if (s->msix_on) {
+        msix_unset_vector_notifiers(pdev);
+        nvmm_disable_msix(nvmm_pt_machine(), s->bus, s->slot, s->func);
+        s->msix_on = false;
+    }
+    if (s->msi_on) {
+        nvmm_setup_msi(nvmm_pt_machine(), s->bus, s->slot, s->func, 0, NULL);
+        s->msi_on = 0;
     }
 }
 
@@ -253,11 +495,26 @@ nvmm_pci_config_write(PCIDevice *pdev, uint32_t addr, uint32_t val, int len)
                             (host & ~mask) | (guest & mask));
     }
     nvmm_pci_update_bars(s);
+    if (s->msi_cap && ranges_overlap(addr, len, s->msi_cap, 24)) {
+        nvmm_pci_update_msi(s);
+    }
+    if (s->msix_cap && ranges_overlap(addr, len, s->msix_cap,
+                                      PCI_CAP_MSIX_SIZEOF)) {
+        nvmm_pci_update_msix(s);
+    }
+}
+
+static unsigned
+nvmm_pci_msi_size(uint16_t flags)
+{
+    return PCI_MSI_DATA_32 + 2 + (flags & PCI_MSI_FLAGS_64BIT ? 4 : 0) +
+        (flags & PCI_MSI_FLAGS_MASKBIT ? 10 : 0);
 }
 
 /*
- * The capability list as the device has it, minus MSI and MSI-X: the
- * guest must not program them before nvmm delivers interrupts (P4).
+ * The capability list as the device has it, minus MSI and MSI-X, whose
+ * places are kept: QEMU's emulated ones go back there (msi_init,
+ * msix_init), so the guest never writes the device's own.
  */
 static void
 nvmm_pci_hide_caps(NvmmPciState *s)
@@ -275,11 +532,18 @@ nvmm_pci_hide_caps(NvmmPciState *s)
         uint8_t next = config[pos + PCI_CAP_LIST_NEXT] & ~3;
 
         if (id == PCI_CAP_ID_MSI || id == PCI_CAP_ID_MSIX) {
+            unsigned size = id == PCI_CAP_ID_MSIX ? PCI_CAP_MSIX_SIZEOF :
+                nvmm_pci_msi_size(pci_get_word(config + pos + PCI_MSI_FLAGS));
+
+            if (id == PCI_CAP_ID_MSI) {
+                s->msi_cap = pos;
+            } else {
+                s->msix_cap = pos;
+            }
             config[prev] = next;
             s->emulated[prev] = 1;
             memset(s->emulated + pos, 1,
-                   MIN(id == PCI_CAP_ID_MSIX ? PCI_CAP_MSIX_SIZEOF : 24,
-                       PCI_CONFIG_SPACE_SIZE - pos));
+                   MIN(size, PCI_CONFIG_SPACE_SIZE - pos));
         } else {
             prev = pos + PCI_CAP_LIST_NEXT;
         }
@@ -332,9 +596,101 @@ nvmm_pci_register_bars(NvmmPciState *s)
 }
 
 static void
+nvmm_pci_hole(NvmmPciBar *bar, uint64_t start, uint64_t len)
+{
+    uint64_t page = qemu_real_host_page_size();
+    uint64_t lo = QEMU_ALIGN_DOWN(start, page);
+    uint64_t hi = MIN(QEMU_ALIGN_UP(start + len, page), bar->size);
+
+    if (bar->hole_hi == 0) {
+        bar->hole_lo = lo;
+        bar->hole_hi = hi;
+    } else {
+        bar->hole_lo = MIN(bar->hole_lo, lo);
+        bar->hole_hi = MAX(bar->hole_hi, hi);
+    }
+}
+
+/*
+ * QEMU's MSI and MSI-X where the device has them, sized as the device's:
+ * host holds the config space as read from the device.
+ */
+static void
+nvmm_pci_setup_interrupts(NvmmPciState *s, const uint8_t *host)
+{
+    PCIDevice *pdev = PCI_DEVICE(s);
+    Error *err = NULL;
+
+    if (s->msi_cap) {
+        uint8_t pos = s->msi_cap;
+        uint16_t flags = pci_get_word(host + pos + PCI_MSI_FLAGS);
+        unsigned nr = 1u << ((flags & PCI_MSI_FLAGS_QMASK) >> 1);
+        unsigned i;
+
+        memset(pdev->config + pos, 0, nvmm_pci_msi_size(flags));
+        if (msi_init(pdev, pos, MIN(nr, NVMM_PT_MAX_MSI),
+                     flags & PCI_MSI_FLAGS_64BIT,
+                     flags & PCI_MSI_FLAGS_MASKBIT, &err) < 0) {
+            warn_reportf_err(err, "%s: no MSI: ", TYPE_NVMM_PCI);
+            err = NULL;
+            s->msi_cap = 0;
+        }
+        for (i = 0; i < NVMM_PT_MAX_MSI; i++) {
+            s->msi[i].s = s;
+            s->msi[i].nr = i;
+        }
+    }
+    if (s->msix_cap) {
+        uint8_t pos = s->msix_cap;
+        uint16_t ctrl = pci_get_word(host + pos + PCI_MSIX_FLAGS);
+        uint32_t table = pci_get_long(host + pos + PCI_MSIX_TABLE);
+        uint32_t pba = pci_get_long(host + pos + PCI_MSIX_PBA);
+        NvmmPciBar *tbar, *pbar;
+        unsigned i;
+
+        s->msix_entries = (ctrl & PCI_MSIX_FLAGS_QSIZE) + 1;
+        s->msix_table_bar = table & PCI_MSIX_FLAGS_BIRMASK;
+        s->msix_table_off = table & ~PCI_MSIX_FLAGS_BIRMASK;
+        s->msix_pba_bar = pba & PCI_MSIX_FLAGS_BIRMASK;
+        s->msix_pba_off = pba & ~PCI_MSIX_FLAGS_BIRMASK;
+        tbar = &s->bars[s->msix_table_bar];
+        pbar = &s->bars[s->msix_pba_bar];
+        memset(pdev->config + pos, 0, PCI_CAP_MSIX_SIZEOF);
+        if (s->msix_table_bar >= PCI_ROM_SLOT ||
+            s->msix_pba_bar >= PCI_ROM_SLOT || !tbar->present || tbar->io ||
+            !pbar->present || pbar->io ||
+            msix_init(pdev, s->msix_entries, &tbar->mr, s->msix_table_bar,
+                      s->msix_table_off, &pbar->mr, s->msix_pba_bar,
+                      s->msix_pba_off, pos, &err) < 0) {
+            if (err) {
+                warn_reportf_err(err, "%s: no MSI-X: ", TYPE_NVMM_PCI);
+            } else {
+                warn_report("%s: no MSI-X: table or PBA not in a memory BAR",
+                            TYPE_NVMM_PCI);
+            }
+            s->msix_cap = 0;
+            return;
+        }
+        nvmm_pci_hole(tbar, s->msix_table_off,
+                      s->msix_entries * PCI_MSIX_ENTRY_SIZE);
+        nvmm_pci_hole(pbar, s->msix_pba_off,
+                      QEMU_ALIGN_UP(s->msix_entries, 64) / 8);
+        s->msix = g_new0(NvmmPciVector, s->msix_entries);
+        for (i = 0; i < s->msix_entries; i++) {
+            s->msix[i].s = s;
+            s->msix[i].nr = i;
+            s->msix[i].msix = true;
+            /* msix_notify() drops vectors nobody declared in use. */
+            msix_vector_use(pdev, i);
+        }
+    }
+}
+
+static void
 nvmm_pci_realize(PCIDevice *pdev, Error **errp)
 {
     NvmmPciState *s = NVMM_PCI(pdev);
+    uint8_t host[PCI_CONFIG_SPACE_SIZE];
     int off;
 
     s->fd = -1;
@@ -367,13 +723,17 @@ nvmm_pci_realize(PCIDevice *pdev, Error **errp)
     s->assigned = true;
 
     for (off = 0; off < PCI_CONFIG_SPACE_SIZE; off += 4) {
-        pci_set_long(pdev->config + off, nvmm_pci_host_read(s, off, 4));
+        pci_set_long(host + off, nvmm_pci_host_read(s, off, 4));
     }
+    memcpy(pdev->config, host, PCI_CONFIG_SPACE_SIZE);
     memset(s->emulated, 0, sizeof(s->emulated));
     memset(s->emulated, 1, PCI_CONFIG_HEADER_SIZE);
     pci_set_long(pdev->config + PCI_ROM_ADDRESS, 0);
+    /* MSI or MSI-X only: no legacy interrupt line. */
+    pdev->config[PCI_INTERRUPT_PIN] = 0;
     nvmm_pci_hide_caps(s);
     nvmm_pci_register_bars(s);
+    nvmm_pci_setup_interrupts(s, host);
     return;
 
 fail:
@@ -385,14 +745,32 @@ static void
 nvmm_pci_exit(PCIDevice *pdev)
 {
     NvmmPciState *s = NVMM_PCI(pdev);
-    int i;
+    unsigned i;
 
+    if (s->assigned) {
+        nvmm_pci_stop_interrupts(s);
+    }
+    if (s->msix_cap) {
+        msix_unuse_all_vectors(pdev);
+        msix_uninit(pdev, &s->bars[s->msix_table_bar].mr,
+                    &s->bars[s->msix_pba_bar].mr);
+        for (i = 0; i < s->msix_entries; i++) {
+            nvmm_pci_vector_free(&s->msix[i]);
+        }
+        g_free(s->msix);
+        s->msix = NULL;
+    }
+    if (s->msi_cap) {
+        msi_uninit(pdev);
+        for (i = 0; i < NVMM_PT_MAX_MSI; i++) {
+            nvmm_pci_vector_free(&s->msi[i]);
+        }
+    }
     for (i = 0; i < PCI_ROM_SLOT; i++) {
         NvmmPciBar *bar = &s->bars[i];
 
         if (bar->present && bar->mapped != PCI_BAR_UNMAPPED) {
-            nvmm_unmap_bar(nvmm_pt_machine(), s->bus, s->slot, s->func,
-                           bar->mapped, bar->size);
+            nvmm_pci_bar_pieces(s, bar, bar->mapped, false);
             bar->mapped = PCI_BAR_UNMAPPED;
         }
     }
@@ -406,8 +784,19 @@ nvmm_pci_exit(PCIDevice *pdev)
     }
 }
 
+static void
+nvmm_pci_reset(DeviceState *dev)
+{
+    NvmmPciState *s = NVMM_PCI(dev);
+
+    if (s->assigned) {
+        nvmm_pci_stop_interrupts(s);
+    }
+}
+
 static const Property nvmm_pci_properties[] = {
     DEFINE_PROP_STRING("host", NvmmPciState, host),
+    DEFINE_PROP_BOOL("x-debug", NvmmPciState, debug, false),
 };
 
 static void
@@ -422,6 +811,7 @@ nvmm_pci_class_init(ObjectClass *klass, const void *data)
     k->config_write = nvmm_pci_config_write;
     dc->desc = "PCI passthrough of a ppt device with NVMM (FreeBSD)";
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
+    device_class_set_legacy_reset(dc, nvmm_pci_reset);
     device_class_set_props(dc, nvmm_pci_properties);
 }
 

@@ -1115,3 +1115,60 @@ Next: P4, interrupts: MSI and MSI-X emulated in QEMU (`msi_init`,
 `msix_init` over the device's table), the host vectors set up with
 `ppt_setup_msi`/`ppt_setup_msix` and delivered through eventfds that QEMU
 turns into guest MSIs.
+
+### 16.11 P4: interrupts (2026-11-30)
+
+What went in:
+
+- Kernel: `NVMM_IOC_SETUP_MSI` (`'N'` 44, all vectors at once, up to 32,
+  count 0 turns MSI off), `NVMM_IOC_SETUP_MSIX` (45, one table entry,
+  masked or not) and `NVMM_IOC_DISABLE_MSIX` (46). QEMU passes an eventfd
+  per vector; nvmm takes a reference (`fget` + `eventfd_get`), ppt keeps
+  it in the vector's `pptintr_arg`, and the host interrupt handler calls
+  `eventfd_signal()`. The handler is now an ithread handler, not bhyve's
+  filter, because `eventfd_signal()` takes a sleep mutex. A device without
+  MSI is refused (`EOPNOTSUPP`): no legacy INTx yet, a level-triggered line
+  needs masking until the guest's EOI.
+- `libnvmm`: `nvmm_setup_msi`, `nvmm_setup_msix`, `nvmm_disable_msix`.
+- QEMU: MSI and MSI-X are emulated where the device has them, with its
+  sizes (`msi_init`, `msix_init` over the device's table and PBA BARs); the
+  guest never writes the device's own capabilities or table. The pages of
+  the MSI-X table and PBA stay trapped (QEMU emulates the table, the rest of
+  those pages goes through `PCIOCBARIO`); the rest of the BAR is mapped by
+  nvmm, in at most two pieces. MSI: when the guest enables it or changes the
+  vector count, nvmm sets the vectors up. MSI-X: QEMU's vector notifiers
+  call nvmm for each vector the guest unmasks or masks. Each eventfd is a
+  main-loop handler that calls `msi_notify`/`msix_notify`. Reset and exit
+  take the host vectors down. The interrupt pin reads 0. `x-debug=on`
+  reports the set-up and the first interrupt of each vector.
+
+Bug found on the way: QEMU's `msix_notify()` drops vectors that the device
+never declared with `msix_vector_use()`; the host interrupts reached QEMU
+and went nowhere. All vectors are now declared at realize, as vfio-pci
+does.
+
+Results on the ASUS (AMD-Vi), `-device nvmm-pci-passthru,host=04:00.3`:
+xhci0, the AMD Raven USB 3.1 controller (MSI-X 8 vectors, table and PBA in
+the last two pages of its 1 MB BAR 0), with nothing of the host on it, and
+an 8 GB USB stick in one of its ports; Alpine virt guest, OVMF:
+
+| Test | Result |
+|---|---|
+| guest `xhci_hcd` binds, MSI-X on vector 0 (`0xfee00000`, data `0x23`), USB 2 and 3 root hubs | ok |
+| before the `msix_vector_use` fix: host `ppt1` 2 interrupts, guest 0, Enable Slot aborted | fixed |
+| stick enumerated in the guest (0718:0710 TF10, serial as on the host), `sda` with its two partitions | ok |
+| first 64 MB read in the guest: SHA-256 `7d1093df…04b6`, the same as read on the host before the run | ok |
+| interrupts: host `ppt1` 2791, guest `xhci_hcd` 2789 | ok |
+| QEMU exits 0; `hw.nvmm.pt` domains and pages 0, no machines; AMD-Vi event log empty | ok |
+
+PCI passthrough works end to end on AMD: IOMMU domain, BARs, config
+space, MSI-X and DMA. Still open:
+
+- Packaging: the port's `files/` (copy `nvmm-pt.[ch]`, the meson and
+  `nvmm-all.c` changes), a freedomnas-nvmm release with the new ABI.
+- Intel VT-d on the i5 box (built, never run).
+- MSI only (no MSI-X) device, and a PCIe device on q35.
+- Legacy INTx.
+- The ivhd unload bug (16.8): reproduce with bhyve's vmm.ko and report.
+- FreedomNAS VM module: choose a device, write `pptdevs` and `nvmm_load`
+  to `loader.conf`.
