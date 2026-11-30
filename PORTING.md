@@ -791,8 +791,7 @@ warp or oops. **A6 passed.**
   refused. In both cases the kernel already stops the second module
   ("interface vmm.1 already present"), thanks to nvmm's
   `MODULE_VERSION(vmm, 1)` (decision D3), before nvmm's own check. SVM
-  disabled by the BIOS is not tested (the ASUS firmware has no such
-  option to try without risk); S3 is still to test.
+  disabled by the BIOS is not tested yet; S3 is still to test.
 - **VMX re-tested on the i5** with the same module (both backends, the
   XSAVEC and TSC fixes): the Alpine workload of A6 under QEMU + NVMM,
   login in 11 s, XSAVE in the "standard" format (Haswell has no XSAVEC),
