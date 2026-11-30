@@ -94,6 +94,11 @@ struct nvmm_machine {
 
 	/* Implementation-specific */
 	void *machdata;
+
+#ifdef __FreeBSD__
+	/* PCI passthrough: the IOMMU domain of the assigned devices. */
+	void *iommu;
+#endif
 };
 
 struct nvmm_impl {

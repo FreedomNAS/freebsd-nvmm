@@ -49,4 +49,10 @@ struct nvmm_ioc_debug_gpa {
 
 #define NVMM_IOC_DEBUG_GPA	_IOW('N', 100, struct nvmm_ioc_debug_gpa)
 
+/*
+ * FreeBSD, PCI passthrough phase P1: bring the IOMMU up as the first
+ * device assignment would (nvmm_pt_debug_iommu). ENXIO without an IOMMU.
+ */
+#define NVMM_IOC_DEBUG_IOMMU	_IO('N', 101)
+
 #endif /* _NVMM_DEBUG_H_ */

@@ -932,8 +932,9 @@ the SVM port for the kernel, plus the QEMU device on top.
 
 - GPUs: option ROM, function level reset that some cards lack, vendor
   drivers that detect a VM. Hard on bhyve and on KVM too; no promise.
-- INTx (legacy interrupts) is more work than MSI; bhyve supports only
-  MSI/MSI-X, and so would we at first.
+- INTx (legacy interrupts): bhyve's ppt.c takes a device without MSI as
+  one shared legacy vector and delivers it like an MSI, so it comes for
+  free with P4; level-triggered sharing makes it the least reliable path.
 - Every page of a guest with a device is wired: no overcommit, as on bhyve
   and VFIO.
 - RMRR regions (USB and graphics on Intel boards) must stay identity mapped;
@@ -947,5 +948,64 @@ the SVM port for the kernel, plus the QEMU device on top.
 
 - i5-4440 test box (Intel DH87RL): ACPI DMAR table present, two DRHD units
   and interrupt remapping (checked under Linux, 2026-11-30). VT-d is usable.
-- ASUS AIO (Ryzen 7 3700U): not checked yet (offline); look for the IVRS
-  table with `acpidump -t`.
+- ASUS AIO (Ryzen 7 3700U): IVRS table present, one IVHD, the IOMMU is
+  `pci0:0:0:2` (Raven IOMMU, no driver in the stock kernel). Checked
+  2026-11-30.
+
+### 16.8 P1: IOMMU drivers and device claim (2026-11-30)
+
+What went in:
+
+- `sys/dev/nvmm/x86/iommu/`: `iommu.c`, `iommu.h`, `vtd.c`, `amdvi_hw.c`,
+  `amdviiommu.c`, `ivrs_drv.c`, `amdvi_priv.h`, `ppt.c`, `ppt.h`, copied
+  from FreeBSD releng/15.1 (`bb03631`, `sys/amd64/vmm`). Changes kept small
+  so that upstream fixes can be merged: sysctls and tunables under
+  `hw.nvmm` (`hw.nvmm.iommu.*`, `hw.nvmm.amdvi.*`, `hw.nvmm.ppt.devices`),
+  `struct vm` replaced by `struct nvmm_machine`, and the calls into vmm.ko
+  replaced by `nvmm_pt_*`. `ivhd_if.m` is built from SYSDIR, like vmm.ko.
+- `nvmm_pt.c`/`nvmm_pt.h`: the glue. CPU vendor, `Maxmem`, the `pptdevs`
+  tunables (same names as bhyve, so an existing `loader.conf` line works),
+  BAR mapping into the machine's vmspace (bhyve's `vmm_mmio_alloc`), and
+  stubs for P2 (domain teardown on unassign) and P4 (MSI delivery).
+- `struct nvmm_machine` has an `iommu` field on FreeBSD (unused until P2).
+- The nvmm module is now `SI_ORDER_FIRST` in `SI_SUB_DRIVERS`, and `ppt`
+  claims nothing until nvmm loaded (`nvmm_pt_ready`). Unload runs
+  `iommu_cleanup()`.
+- Debug build: `NVMM_IOC_DEBUG_IOMMU` brings the IOMMU up as the first
+  assignment will; `nvmmtest iommu` runs it twice.
+
+Decisions taken without asking (cheap to change):
+
+- I1. The IOMMU comes up at the first assignment, as in bhyve, never at
+  load: a host that does not use passthrough never runs with DMA
+  remapping. AMD-Vi also needs `hw.nvmm.amdvi.enable=1`, as in bhyve.
+- I2. To claim a device that has a host driver, nvmm.ko must be loaded by
+  the loader (`nvmm_load="YES"`), not by `kld_list`: newbus only offers
+  unattached devices to a driver that arrives later. The VM module will
+  have to write that when passthrough is configured.
+
+Bug found (also in bhyve, by reading): a kld unloads its modules in the
+reverse order they loaded (`kern_module.c`), so the `ivhd` driver detached
+first and freed the AMD-Vi command and event buffers while the IOMMU was
+still on; the nvmm module then wrote through the detached softcs in
+`amdvi_disable()`. The ASUS reset on `kldunload` with no dump (no swap).
+Fix: `ivhd_detach()` calls `iommu_cleanup()` first, and `iommu_cleanup()`
+leaves `ops`/`iommu_avail` cleared so that a second call does nothing.
+bhyve's vmm.ko has the same order (vmm at `SI_SUB_SMP + 1`, the drivers at
+`SI_SUB_DRIVERS`): to report upstream once reproduced with vmm.ko.
+
+Results on the ASUS (AMD-Vi, debug module):
+
+| Test | Result |
+|---|---|
+| build, normal and `-DNVMM_DEBUG`, `-Werror`; every undefined symbol in the 15.1-p7 kernel; imported symbols local to the module | ok |
+| runtime load, `nvmmtest iommu`: initialized 0 → 1, twice | ok |
+| host after bring-up: NVMe read 1.5 GB/s, write + fsync, network, `dev.ivhd.0` event log empty | ok |
+| `kldunload` with the IOMMU on, before the fix | host reset |
+| `kldunload` with the IOMMU on, after the fix: ivhd and amdviiommu detach, packaged module loads again | ok |
+| boot with `pptdevs="1/0/0"`, `nvmm_load`: Wi-Fi card `iwm0` becomes `ppt0`, `hw.nvmm.ppt.devices` 1 | ok |
+| bring-up with `ppt0` outside the host domain, then the full `nvmmtest` | ok |
+
+Intel VT-d (`vtd.c`) is built but not run yet: the i5 box runs Debian now.
+Next: P2, a domain per machine with its memory wired and kept in sync with
+`nvmm_gpa_map`/`nvmm_gpa_unmap`.

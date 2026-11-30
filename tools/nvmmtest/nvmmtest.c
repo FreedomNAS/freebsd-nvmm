@@ -2025,6 +2025,50 @@ test_exit_without_destroy(void)
 	check_counters("exit without destroy");
 }
 
+/*
+ * PCI passthrough phase P1 (PORTING.md section 16), debug build only:
+ * bring the IOMMU up as the first device assignment will, twice, and show
+ * what the module sees. The host must keep working afterwards: disks,
+ * network and USB all go through the IOMMU's host domain from then on.
+ */
+static int
+sysctl_int(const char *name)
+{
+	int v = -1;
+	size_t len = sizeof(v);
+
+	if (sysctlbyname(name, &v, &len, NULL, 0) == -1)
+		return -1;
+	return v;
+}
+
+static void
+test_iommu(int fd)
+{
+	int error;
+
+	printf("iommu: initialized %d, ppt devices %d\n",
+	    sysctl_int("hw.nvmm.iommu.initialized"),
+	    sysctl_int("hw.nvmm.ppt.devices"));
+	if (sysctl_int("hw.nvmm.debug") != 1) {
+		check(false, "iommu: needs a module built with -DNVMM_DEBUG");
+		return;
+	}
+	error = ioctl(fd, NVMM_IOC_DEBUG_IOMMU) == -1 ? errno : 0;
+	if (error == ENXIO) {
+		printf("iommu: no usable IOMMU (VT-d off, or AMD-Vi without "
+		    "hw.nvmm.amdvi.enable=1)\n");
+		return;
+	}
+	check(error == 0, "iommu: first bring-up: %s", strerror(error));
+	check(sysctl_int("hw.nvmm.iommu.initialized") == 1,
+	    "iommu: not initialized after bring-up");
+	error = ioctl(fd, NVMM_IOC_DEBUG_IOMMU) == -1 ? errno : 0;
+	check(error == 0, "iommu: second bring-up: %s", strerror(error));
+	printf("iommu: initialized %d\n",
+	    sysctl_int("hw.nvmm.iommu.initialized"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2034,6 +2078,14 @@ main(int argc, char **argv)
 
 	only_run = argc > 1 && strcmp(argv[1], "run") == 0;
 	only_base = argc > 1 && strcmp(argv[1], "base") == 0;
+	if (argc > 1 && strcmp(argv[1], "iommu") == 0) {
+		setvbuf(stdout, NULL, _IOLBF, 0);
+		fd = open_nvmm();
+		test_iommu(fd);
+		close(fd);
+		printf("%s\n", nfail ? "FAILED" : "OK");
+		return nfail ? 1 : 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "avx") == 0) {
 		setvbuf(stdout, NULL, _IOLBF, 0);
 		fd = open_nvmm();

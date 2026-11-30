@@ -48,6 +48,9 @@
 #include <dev/nvmm/nvmm_ioctl.h>
 #ifdef NVMM_DEBUG
 #include <dev/nvmm/nvmm_debug.h>
+#ifdef __FreeBSD__
+#include <dev/nvmm/x86/iommu/nvmm_pt.h>
+#endif
 #endif
 
 static struct nvmm_machine machines[NVMM_MAX_MACHINES];
@@ -1259,6 +1262,10 @@ nvmm_ioctl_internal(struct nvmm_owner *owner, unsigned long cmd, void *data)
 #ifdef NVMM_DEBUG
 	case NVMM_IOC_DEBUG_GPA:
 		return nvmm_debug_gpa(owner, data);
+#ifdef __FreeBSD__
+	case NVMM_IOC_DEBUG_IOMMU:
+		return nvmm_pt_debug_iommu();
+#endif
 #endif
 	default:
 		return EINVAL;

@@ -66,6 +66,7 @@
 #include <dev/nvmm/nvmm_os.h>
 #include <dev/nvmm/nvmm_internal.h>
 #include <dev/nvmm/nvmm_ioctl.h>
+#include <dev/nvmm/x86/iommu/nvmm_pt.h>
 
 MALLOC_DEFINE(M_NVMM, "nvmm", "NVMM data");
 
@@ -662,6 +663,7 @@ nvmm_load(void)
 	    nvmm_power_resume, NULL, EVENTHANDLER_PRI_ANY);
 
 	nvmm_loaded = true;
+	nvmm_pt_set_ready(true);
 	os_printf("nvmm: attached, using backend %s\n", nvmm_impl->name);
 	return 0;
 }
@@ -674,6 +676,7 @@ nvmm_unload(void)
 	if (os_atomic_load_uint(&nmachines) > 0)
 		return EBUSY;
 
+	nvmm_pt_set_ready(false);
 	EVENTHANDLER_DEREGISTER(power_resume, nvmm_resume_tag);
 	EVENTHANDLER_DEREGISTER(power_suspend, nvmm_suspend_tag);
 
@@ -683,6 +686,7 @@ nvmm_unload(void)
 		nvmm_dev = NULL;
 	}
 
+	nvmm_pt_fini();
 	nvmm_fini();
 	nvmm_ipi_free();
 	nvmm_loaded = false;
@@ -714,6 +718,12 @@ static moduledata_t nvmm_moddata = {
 	.priv = NULL,
 };
 
-DECLARE_MODULE(nvmm, nvmm_moddata, SI_SUB_DRIVERS, SI_ORDER_ANY);
+/*
+ * SI_ORDER_FIRST: nvmm must be loaded before the ppt driver, registered in
+ * the same file at SI_SUB_DRIVERS/SI_ORDER_MIDDLE, probes for devices to
+ * claim (nvmm_pt_ready). On amd64 (EARLY_AP_STARTUP) the APs are already
+ * running at SI_SUB_DRIVERS, so VMXON/EFER.SVME reach every CPU.
+ */
+DECLARE_MODULE(nvmm, nvmm_moddata, SI_SUB_DRIVERS, SI_ORDER_FIRST);
 MODULE_VERSION(nvmm, NVMM_KERN_VERSION);
 MODULE_VERSION(vmm, 1);
