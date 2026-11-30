@@ -782,8 +782,25 @@ found and fixed, both also in the Intel backend (to re-verify on the i5):
 Then **Devuan Excalibur 6.1.1** minimal-live (Linux 6.12, UEFI with the ISO
 kernel passed to OVMF, 4 vCPUs): `apt-get update`/`install gcc libc6-dev
 xz-utils`, AVX2 ×4, 3×200 MB xz with identical sha256, clocksource `tsc`, no
-warp or oops. **A6 passed.** A7 remains (package with both backends), after
-re-testing VMX on the i5.
+warp or oops. **A6 passed.**
+
+2026-11-26, after A6:
+
+- **A1 refusals passed** on the ASUS, both orders: with `vmm.ko` loaded,
+  `kldload nvmm.ko` is refused; with `nvmm.ko` loaded, `kldload vmm` is
+  refused. In both cases the kernel already stops the second module
+  ("interface vmm.1 already present"), thanks to nvmm's
+  `MODULE_VERSION(vmm, 1)` (decision D3), before nvmm's own check. SVM
+  disabled by the BIOS is not tested (the ASUS firmware has no such
+  option to try without risk); S3 is still to test.
+- **VMX re-tested on the i5** with the same module (both backends, the
+  XSAVEC and TSC fixes): the Alpine workload of A6 under QEMU + NVMM,
+  login in 11 s, XSAVE in the "standard" format (Haswell has no XSAVEC),
+  clocksource `tsc` with no warp, `apk` clean, AVX2 ×4 identical, sha256
+  identical (the run was stopped by hand during the last xz round).
+  Sarah's `alpine` VM was restarted on the new module.
+
+A7 remains (package with both backends), then S3 on the ASUS.
 
 ### 15.5 Risks
 
