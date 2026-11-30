@@ -26,6 +26,7 @@
 #include "qemu/range.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_device.h"
+#include "hw/pci/pci_bus.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/msix.h"
 #include "qemu/event_notifier.h"
@@ -595,6 +596,26 @@ nvmm_pci_register_bars(NvmmPciState *s)
     }
 }
 
+/* Whether the device's own capability list has id. */
+static bool
+pci_find_capability_host(const uint8_t *config, uint8_t id)
+{
+    uint8_t pos;
+    int guard = 0;
+
+    if (!(pci_get_word(config + PCI_STATUS) & PCI_STATUS_CAP_LIST)) {
+        return false;
+    }
+    pos = config[PCI_CAPABILITY_LIST] & ~3;
+    while (pos >= PCI_CONFIG_HEADER_SIZE && guard++ < 48) {
+        if (config[pos + PCI_CAP_LIST_ID] == id) {
+            return true;
+        }
+        pos = config[pos + PCI_CAP_LIST_NEXT] & ~3;
+    }
+    return false;
+}
+
 static void
 nvmm_pci_hole(NvmmPciBar *bar, uint64_t start, uint64_t len)
 {
@@ -726,6 +747,19 @@ nvmm_pci_realize(PCIDevice *pdev, Error **errp)
         pci_set_long(host + off, nvmm_pci_host_read(s, off, 4));
     }
     memcpy(pdev->config, host, PCI_CONFIG_SPACE_SIZE);
+
+    /*
+     * PCI Express only behind a port of an express bus (q35's
+     * pcie-root-port), and only for a PCIe device; on the root bus or on
+     * pc it is a conventional device that keeps its PCIe capability, as
+     * the guest saw it on pc. The extended config space reads 0: no
+     * extended capabilities.
+     */
+    if (!pci_find_capability_host(host, PCI_CAP_ID_EXP) ||
+        !pci_bus_is_express(pci_get_bus(pdev)) ||
+        pci_bus_is_root(pci_get_bus(pdev))) {
+        pdev->cap_present &= ~QEMU_PCI_CAP_EXPRESS;
+    }
     memset(s->emulated, 0, sizeof(s->emulated));
     memset(s->emulated, 1, PCI_CONFIG_HEADER_SIZE);
     pci_set_long(pdev->config + PCI_ROM_ADDRESS, 0);
@@ -799,6 +833,13 @@ static const Property nvmm_pci_properties[] = {
     DEFINE_PROP_BOOL("x-debug", NvmmPciState, debug, false),
 };
 
+/* Sized as express before realize, like vfio-pci; realize may undo it. */
+static void
+nvmm_pci_instance_init(Object *obj)
+{
+    PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
+}
+
 static void
 nvmm_pci_class_init(ObjectClass *klass, const void *data)
 {
@@ -819,8 +860,10 @@ static const TypeInfo nvmm_pci_info = {
     .name          = TYPE_NVMM_PCI,
     .parent        = TYPE_PCI_DEVICE,
     .instance_size = sizeof(NvmmPciState),
+    .instance_init = nvmm_pci_instance_init,
     .class_init    = nvmm_pci_class_init,
     .interfaces = (const InterfaceInfo[]) {
+        { INTERFACE_PCIE_DEVICE },
         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
         { },
     },

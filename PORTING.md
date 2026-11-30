@@ -1172,3 +1172,23 @@ space, MSI-X and DMA. Still open:
 - The ivhd unload bug (16.8): reproduce with bhyve's vmm.ko and report.
 - FreedomNAS VM module: choose a device, write `pptdevs` and `nvmm_load`
   to `loader.conf`.
+
+### 16.12 q35 and PCIe (2026-11-30)
+
+The device declares both PCI interfaces and is sized as PCI Express before
+realize, like vfio-pci; realize keeps it express only behind a port of an
+express bus (q35 with `pcie-root-port`) and for a device with a PCIe
+capability. On the root bus or on pc it is a conventional device that
+keeps its PCIe capability. The extended config space reads 0 (no extended
+capabilities: AER and the like stay hidden).
+
+Same xhci0 test on the ASUS, three topologies:
+
+| Machine | Guest address | Config | Stick, first 64 MB |
+|---|---|---|---|
+| pc | `00:06.0` | 256 bytes | `7d1093df…04b6` ok |
+| q35, root bus | `00:06.0` | 256 bytes | `7d1093df…04b6` ok |
+| q35, `pcie-root-port` | `01:00.0` | 4096 bytes, link 8 GT/s | `7d1093df…04b6` ok |
+
+MSI-X interrupts in all three, no AER or other errors in the guest, QEMU
+exits 0, `hw.nvmm.pt` back to 0, AMD-Vi event log empty.
