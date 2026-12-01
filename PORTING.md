@@ -1166,8 +1166,9 @@ space, MSI-X and DMA. Still open:
 
 - Packaging: the port's `files/` (copy `nvmm-pt.[ch]`, the meson and
   `nvmm-all.c` changes), a freedomnas-nvmm release with the new ABI.
-- Intel VT-d on the i5 box (built, never run).
-- MSI only (no MSI-X) device, and a PCIe device on q35.
+- Intel VT-d on the i5 box (built, never run): done, 16.13.
+- MSI only (no MSI-X) device, and a PCIe device on q35: done, 16.12 and
+  16.13.
 - Legacy INTx.
 - The ivhd unload bug (16.8): reproduce with bhyve's vmm.ko and report.
 - FreedomNAS VM module: choose a device, write `pptdevs` and `nvmm_load`
@@ -1192,3 +1193,27 @@ Same xhci0 test on the ASUS, three topologies:
 
 MSI-X interrupts in all three, no AER or other errors in the guest, QEMU
 exits 0, `hw.nvmm.pt` back to 0, AMD-Vi event log empty.
+
+### 16.13 Intel VT-d (2026-12-01)
+
+Box .200 (i5-4440, H81): packaged `freedomnas-nvmm` 0.3.0 and
+`qemu-nox11` 11.1.2_3, `nvmm_load="YES"` and `pptdevs="0/25/0"` in
+`loader.conf`. The onboard Intel I217-V (8086:153b) is a PCH device with
+power management, MSI (one vector, 64 bit) and Advanced Features: no
+MSI-X, no PCIe capability. Alpine virt 3.24 guest with `e1000e`; the
+cable leads to a machine that is off (link at 100 Mb/s, nobody answers
+ARP).
+
+| Machine | Guest address | Config | Result |
+|---|---|---|---|
+| pc | `00:06.0` | 256 bytes | driver up, MAC from the EEPROM, link up |
+| q35, `pcie-root-port` | `01:00.0` | 256 bytes (conventional endpoint, as on the host) | same |
+
+MSI in both: QEMU reports one vector and the first interrupt; host
+`ppt0` 28 and guest `eth1` 27 per run. No DMAR faults, QEMU exits 0,
+`hw.nvmm.pt` domains and pages back to 0.
+
+Taking a card that a FreedomNAS bridge uses breaks that bridge on
+FreeBSD: `ifconfig_<bridge>="inet … addm a addm b"` stops at the missing
+port and the address is never set. The card has to leave the bridge first
+(the VM module's passthrough tab has to do it).
