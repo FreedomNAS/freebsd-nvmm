@@ -56,7 +56,8 @@ users who run virtual machines to that group.
 FreedomNAS installs all of this as the `freedomnas-nvmm` package, together with
 the patched `qemu-nox11`. To load the module at boot, add `nvmm_load="YES"` to
 `/boot/loader.conf`. For passthrough, reserve the devices with `pptdevs` as for
-bhyve, for example `pptdevs="0/25/0"`.
+bhyve, for example `pptdevs="0/25/0"`; on AMD also set
+`hw.nvmm.amdvi.enable=1` there.
 
 ## Credits and license
 
