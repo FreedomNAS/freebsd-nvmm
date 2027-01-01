@@ -58,6 +58,11 @@ sudo kldload nvmm
 nvmmctl identify
 ```
 
+If `nvmmctl` answers `nvmm_init failed: No such file or directory`, the module
+loaded but found no usable processor: `dmesg | grep nvmm` says why. Most often
+VT-x or SVM is disabled in the firmware. To load the module at every boot, add
+`nvmm_load="YES"` to `/boot/loader.conf`.
+
 Run a guest, here an installer image on the serial console:
 
 ```sh
