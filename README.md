@@ -16,7 +16,7 @@ machines module uses QEMU on every edition: KVM on Linux, NVMM on FreeBSD.
 | Intel VMX backend | Works. Verified on an i5-4440 (Haswell) and an i5-3330 (Ivy Bridge). |
 | AMD SVM backend | Works. Verified on a Ryzen 7 3700U (Zen+). |
 | libnvmm, `nvmmctl(8)`, NetBSD's libnvmm tests | Built and passing on FreeBSD. |
-| QEMU with NVMM acceleration | Alpine Linux, Debian, Devuan and Windows 11 guests verified, with several vCPUs, BIOS and UEFI (OVMF). |
+| QEMU with NVMM acceleration | Alpine Linux, Debian, Devuan, FreeBSD and Windows 11 guests verified, with several vCPUs, BIOS and UEFI (OVMF). |
 | PCI passthrough | Works on Intel VT-d and AMD-Vi, `pc` and `q35` machines, MSI and MSI-X. |
 
 All testing is done on real hardware, never in nested virtual machines.
@@ -80,7 +80,8 @@ qemu-system-x86_64 -accel nvmm -cpu host -smp 2 -m 1024 -nographic \
 - **Not together with bhyve.** `nvmm.ko` and `vmm.ko` exclude each other.
 - **Three processors tested**: the i5-4440, the i5-3330 and the Ryzen 7 3700U
   above. Reports from other processors are welcome, working or not.
-- **Guests**: FreeBSD as a guest is not verified yet.
+- **Guests**: FreeBSD 14.5 and 15.2, Debian, Alpine and Windows 11 have been run.
+  FreeBSD only on Intel so far.
 - **Suspend to RAM (S3)** of the host is implemented, never tested.
 - **Passthrough**: the guest's memory is wired. GPUs have not been tried. Up to
   QEMU package 11.1.2_3 the PCIe extended capabilities are hidden from the guest.

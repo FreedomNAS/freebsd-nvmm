@@ -667,8 +667,7 @@ without AVX in the host): before corrupted, now intact.
 | Alpine 3.24.4 virt, ISO, 2 vCPUs, up to login | **10 s** | 38 s |
 | Alpine, extracted kernel, IDE or virtio CD, 1–2 vCPUs | 4 s | 35 s |
 
-To do: FreeBSD 15.1 as a guest (the official image does not use the serial
-console, another way to verify boot is needed), TSC warp between vCPUs
+To do: FreeBSD as a guest (done, section 18), TSC warp between vCPUs
 (~0.8 s, Linux tolerates it by switching to HPET), `emulators/qemu` port
 for the FreedomNAS repo.
 
@@ -1342,3 +1341,31 @@ passed whatever was in the register: harmless without FRED, where the pointer
 is only stored, a jump to a random address with it. The module now always
 passes an empty handler, as `vmm.ko` does; 15.1 ignores it, so one binary is
 right on both.
+
+## 18. FreeBSD as a guest (2027-01-01)
+
+Packages 0.5.0 and QEMU 11.1.2_6 on the i5-3330 (FreeBSD 15.2), with FreeBSD's
+own BASIC-CI images, which have a serial console:
+
+| Guest | Machine | Firmware | Disk, network | CPUs |
+|---|---|---|---|---|
+| 15.2 | pc | SeaBIOS | virtio, virtio | 2, and 4 with a `make -j4` of `nvmm.ko` |
+| 15.2 | pc | SeaBIOS | IDE, e1000 | 1 |
+| 15.2 | q35, root ports | OVMF | virtio, virtio | 2 |
+| 15.2 | q35 | SeaBIOS | AHCI, e1000e | 2 |
+| 14.5 | pc | SeaBIOS | virtio, virtio | 4 |
+| 14.5 | q35, root ports | OVMF | NVMe, virtio | 2 |
+
+Each one: 256 MB read, written and read back, and fetched over the network,
+always with the host's SHA-256; AES and SHA jobs on all CPUs with equal results;
+2400 processes started; a clock that stays within 1 ms of the host's over 20 to
+40 seconds; power off. Three were also rebooted from inside (15.2 on pc, on q35
+with OVMF and with AHCI). Login after 9 to 23 seconds. No errors in the guests'
+`dmesg`. The guest takes TSC-low as its clock.
+
+On q35 with virtio only and no PCIe device the guest's AHCI controller fell back
+to INTx ("Failed to allocate MSI/MSI-x"); with root ports or an e1000e it uses
+MSI. It looks like FreeBSD's own rule about chipsets without PCIe, not checked
+further.
+
+Not tested: FreeBSD as a guest on AMD, and with a passed-through device.

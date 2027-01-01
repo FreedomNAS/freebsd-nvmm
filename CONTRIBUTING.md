@@ -7,7 +7,7 @@ open an [issue](https://github.com/FreedomNAS/freebsd-nvmm/issues).
 
 - **Other processors.** Only three have been tested. Run `nvmmctl identify`, boot
   a guest and say how it went, also when everything works.
-- **Other guests**, FreeBSD first.
+- **Other guests**: the BSDs, other Linux distributions, older Windows.
 - **Suspend to RAM** of the host with the module loaded.
 - **Passthrough of more devices**: network cards, disk controllers, GPUs.
 - **bhyve's AMD-Vi unload order.** Reading the code, `vmm.ko` detaches `ivhd`
