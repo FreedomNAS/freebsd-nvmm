@@ -85,6 +85,8 @@
 .Fn nvmm_assist_io "struct nvmm_machine *mach" "struct nvmm_vcpu *vcpu"
 .Ft int
 .Fn nvmm_assist_mem "struct nvmm_machine *mach" "struct nvmm_vcpu *vcpu"
+.Ft int
+.Fn nvmm_assist_task_switch "struct nvmm_machine *mach" "struct nvmm_vcpu *vcpu"
 .Sh DESCRIPTION
 .Nm
 provides a library for emulator software to handle hardware-accelerated virtual
@@ -490,6 +492,7 @@ structure is used to handle VM exits:
 #define NVMM_VCPU_EXIT_NMI_READY	0x0000000000001002ULL
 #define NVMM_VCPU_EXIT_HALTED		0x0000000000001003ULL
 #define NVMM_VCPU_EXIT_TPR_CHANGED	0x0000000000001004ULL
+#define NVMM_VCPU_EXIT_TASK_SWITCH	0x0000000000001005ULL
 /* x86: instructions. */
 #define NVMM_VCPU_EXIT_RDMSR		0x0000000000002000ULL
 #define NVMM_VCPU_EXIT_WRMSR		0x0000000000002001ULL
@@ -693,6 +696,26 @@ will indicate the guest physical address,
 will indicate if the access is a write, and
 .Va size
 will indicate the size of the access.
+.Ss Task Switch Assist
+On Intel processors a hardware task switch in the guest causes a VM exit with
+reason
+.Cd NVMM_VCPU_EXIT_TASK_SWITCH .
+.Fn nvmm_assist_task_switch
+performs the switch: it saves the old task, loads the new one, and injects the
+fault if there is one.
+It then updates
+.Va rflags ,
+.Va int_shadow
+and
+.Va evt_pending
+in
+.Va vcpu->exit->exitstate .
+If
+.Va evt_pending
+is set, emulator software must not inject another event before the next
+.Fn nvmm_vcpu_run .
+This exit and this function exist only on
+.Fx .
 .Sh RETURN VALUES
 Upon successful completion, each of these functions returns zero.
 Otherwise, a value of \-1 is returned and the global

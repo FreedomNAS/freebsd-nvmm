@@ -173,11 +173,24 @@ os_ipi_vector(void)
 	return nvmm_ipinum;
 }
 
+/*
+ * FreeBSD 15.2 added a second argument, the handler for CPUs with FRED;
+ * 15.1 ignores it. Always passing it lets one binary work on both.
+ */
+typedef int (*nvmm_ipi_alloc_t)(inthand_t *, void (*)(struct trapframe *));
+
+static void
+nvmm_justreturn(struct trapframe *frame __unused)
+{
+}
+
 static void
 nvmm_ipi_alloc(void)
 {
-	nvmm_ipinum = lapic_ipi_alloc(pti ? &IDTVEC(justreturn1_pti) :
-	    &IDTVEC(justreturn));
+	nvmm_ipi_alloc_t alloc = (nvmm_ipi_alloc_t)(uintptr_t)lapic_ipi_alloc;
+
+	nvmm_ipinum = alloc(pti ? &IDTVEC(justreturn1_pti) :
+	    &IDTVEC(justreturn), nvmm_justreturn);
 	if (nvmm_ipinum < 0)
 		nvmm_ipinum = IPI_AST;
 }
@@ -243,6 +256,24 @@ os_vmspace_fault(os_vmspace_t *vm, vaddr_t va, vm_prot_t prot)
 	rv = vm_fault(&vm->vm_map, trunc_page(va), ftype, VM_FAULT_NORMAL,
 	    NULL);
 	return rv == KERN_SUCCESS ? 0 : EFAULT;
+}
+
+/* Read guest memory, within one page. May sleep. */
+int
+os_vmspace_read(os_vmspace_t *vm, gpaddr_t gpa, void *buf, size_t len)
+{
+	vm_page_t page;
+
+	OS_ASSERT((gpa & PAGE_MASK) + len <= PAGE_SIZE);
+
+	if (vm_fault_quick_hold_pages(&vm->vm_map, trunc_page(gpa), PAGE_SIZE,
+	    VM_PROT_READ, &page, 1) != 1)
+		return EFAULT;
+	memcpy(buf, (char *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(page)) +
+	    (gpa & PAGE_MASK), len);
+	vm_page_unhold_pages(&page, 1);
+
+	return 0;
 }
 
 #ifdef NVMM_DEBUG

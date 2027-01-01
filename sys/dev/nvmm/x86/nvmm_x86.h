@@ -72,6 +72,22 @@ struct nvmm_x86_exit_insn {
 	uint64_t npc;
 };
 
+#if defined(__FreeBSD__)
+/* Not in NetBSD: only Intel CPUs exit here, and they always do. */
+struct nvmm_x86_exit_task_switch {
+	uint16_t selector;	/* of the new TSS */
+	uint8_t reason;
+#define NVMM_X86_TASK_SWITCH_CALL	0
+#define NVMM_X86_TASK_SWITCH_IRET	1
+#define NVMM_X86_TASK_SWITCH_JMP	2
+#define NVMM_X86_TASK_SWITCH_GATE	3
+	bool external;		/* gate: interrupt or exception, not INT n */
+	bool has_error;		/* gate: error code to push */
+	uint32_t error;
+	uint64_t npc;		/* RIP to save in the old TSS */
+};
+#endif
+
 struct nvmm_x86_exit_invalid {
 	uint64_t hwcode;
 };
@@ -89,6 +105,9 @@ struct nvmm_x86_exit_invalid {
 #define NVMM_VCPU_EXIT_NMI_READY	0x0000000000001002ULL
 #define NVMM_VCPU_EXIT_HALTED		0x0000000000001003ULL
 #define NVMM_VCPU_EXIT_TPR_CHANGED	0x0000000000001004ULL
+#if defined(__FreeBSD__)
+#define NVMM_VCPU_EXIT_TASK_SWITCH	0x0000000000001005ULL
+#endif
 /* x86: instructions. */
 #define NVMM_VCPU_EXIT_RDMSR		0x0000000000002000ULL
 #define NVMM_VCPU_EXIT_WRMSR		0x0000000000002001ULL
@@ -105,6 +124,9 @@ struct nvmm_x86_exit {
 		struct nvmm_x86_exit_wrmsr wrmsr;
 		struct nvmm_x86_exit_insn insn;
 		struct nvmm_x86_exit_invalid inv;
+#if defined(__FreeBSD__)
+		struct nvmm_x86_exit_task_switch task_switch;
+#endif
 	} u;
 	struct {
 		uint64_t rflags;

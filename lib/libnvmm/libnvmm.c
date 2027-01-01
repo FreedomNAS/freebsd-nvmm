@@ -30,6 +30,7 @@
 
 #include <sys/cdefs.h>
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +52,9 @@ static struct nvmm_capability __capability;
 
 #ifdef __x86_64__
 #include "libnvmm_x86.c"
+#if defined(__FreeBSD__)
+#include "libnvmm_x86_task.c"
+#endif
 #endif
 
 typedef struct __area {

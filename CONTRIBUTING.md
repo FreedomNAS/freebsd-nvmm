@@ -9,7 +9,6 @@ open an [issue](https://github.com/FreedomNAS/freebsd-nvmm/issues).
   a guest and say how it went, also when everything works.
 - **Other guests**, FreeBSD first.
 - **Suspend to RAM** of the host with the module loaded.
-- **Task switch emulation** in the Intel backend (exit reason 9).
 - **Legacy INTx** for passthrough devices without MSI.
 - **Passthrough of more devices**: network cards, disk controllers, GPUs.
 - **bhyve's AMD-Vi unload order.** Reading the code, `vmm.ko` detaches `ivhd`
@@ -37,7 +36,8 @@ to crash, with a dump device configured.
 3. Run `tools/nvmmtest`, which starts small guests of its own. Some of its tests
    need the module built with `make -DNVMM_DEBUG`.
 4. Boot a real guest with `tools/guestboot/guestboot.sh`.
-5. Shut the guests down: `sysctl hw.nvmm` must show no machines and no vCPUs,
+5. For a change to the exits or to libnvmm, run `tests/guest/taskswitch/run.sh`.
+6. Shut the guests down: `sysctl hw.nvmm` must show no machines and no vCPUs,
    and `kldunload nvmm` must succeed.
 
 Say in the pull request which processor you used. A change to shared code should

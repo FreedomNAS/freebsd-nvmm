@@ -1245,8 +1245,46 @@ The same module on 15.2 without the card: Alpine to login in 10 s with
 SeaBIOS and in 11.5 s with OVMF, packaged and new QEMU.
 
 Found on the way: the first run used SeaBIOS without a boot order, and the
-guest stopped with VM exit 9 (task switch), which the VMX backend does not
-handle. Most likely SeaBIOS booted the Windows loader on the card's disk;
-with the boot order fixed to the CD it does not happen. bhyve emulates task
-switches, NVMM does not: to do. A guest with a passed-through disk
+guest stopped with VM exit 9 (task switch), which the VMX backend did not
+handle (section 17). SeaBIOS had booted the 32-bit Windows 7 on the card's
+disk; with the boot order fixed to the CD it does not happen. A guest with a passed-through disk
 controller needs an explicit boot order.
+
+## 17. Hardware task switches on Intel (2027-01-01)
+
+VMX exits on every task switch (exit reason 9) and the hypervisor does all of
+it. NetBSD returns EXIT_INVALID. SVM does not intercept them here: the
+processor switches by itself.
+
+- Module: a new exit, `NVMM_VCPU_EXIT_TASK_SWITCH` (0x1005, FreeBSD only),
+  with the selector, the reason, the RIP to save and, for a task gate, whether
+  the event was external and its error code. The event is delivered by the
+  switch, so the module takes it back from the VM-entry field.
+- libnvmm: `nvmm_assist_task_switch()` in `libnvmm_x86_task.c`, along the lines
+  of bhyve's `task_switch.c`. Unlike bhyve it also does 16-bit TSSs,
+  virtual-8086 tasks, the T bit, the accessed bits and the clearing of DR7's
+  local bits. All memory accesses are checked before the first write.
+- QEMU: the exit calls the assist, then takes RFLAGS and the interrupt shadow
+  again (an interrupt injected with the old task's IF would make the VM entry
+  fail) and holds interrupts back for one entry if a fault was injected.
+- PDPTEs: with EPT a guest in PAE paging has them in the VMCS, and the CPU
+  loads them only when the guest itself writes CR3. `vmx_pdpte_load()` does it
+  when the state from userland changes CR3, CR0.PG or CR4.PAE, and when a CR0
+  write handled in the kernel turns paging on (an old XXX of NetBSD's).
+- Not done: accessed and dirty bits in the guest's page tables are not set by
+  the emulated accesses, as in the other assists.
+
+Tested with `tests/guest/taskswitch` on the i5-3330 (FreeBSD 15.2), pc and q35:
+the same output on both, in accord with Intel's manual. 0.3.0 stops at the first switch.
+Alpine still boots in the six combinations of 16.14, and the 35 libnvmm tests
+pass. The Windows 7 that stopped on exit 9 boots from a snapshot of its disk
+with both versions, so its own task switch was not reproduced.
+
+### 17.1 FreeBSD 15.2
+
+`lapic_ipi_alloc()` has a second argument in 15.2, the handler for processors
+with FRED. The module did not build there, and the package built for 15.1
+passed whatever was in the register: harmless without FRED, where the pointer
+is only stored, a jump to a random address with it. The module now always
+passes an empty handler, as `vmm.ko` does; 15.1 ignores it, so one binary is
+right on both.

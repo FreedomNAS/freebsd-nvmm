@@ -814,6 +814,7 @@ struct vmx_cpudata {
 	/* General */
 	uint64_t asid;
 	bool gtlb_want_flush;
+	bool pdpte_want_load;
 	bool gtsc_want_update;
 
 	/* VMCS */
@@ -2090,11 +2091,6 @@ vmx_inkernel_handle_cr0(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		return -1;
 	}
 
-	/*
-	 * XXX Handle 32bit PAE paging, need to set PDPTEs, fetched manually
-	 * from CR3.
-	 */
-
 	if (realcr0 & CR0_PG) {
 		ctls1 = vmx_vmread(VMCS_ENTRY_CTLS);
 		efer = vmx_vmread(VMCS_GUEST_IA32_EFER);
@@ -2117,6 +2113,9 @@ vmx_inkernel_handle_cr0(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	vmx_vmwrite(VMCS_CR0_SHADOW, fakecr0);
 	vmx_vmwrite(VMCS_GUEST_CR0, realcr0);
+	if ((oldcr0 ^ fakecr0) & CR0_PG) {
+		cpudata->pdpte_want_load = true;
+	}
 	vmx_inkernel_advance();
 	return 0;
 }
@@ -2153,6 +2152,10 @@ vmx_inkernel_handle_cr4(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	oldcr4 = vmx_vmread(VMCS_GUEST_CR4);
 	if ((oldcr4 ^ gpr) & CR4_TLB_FLUSH) {
 		cpudata->gtlb_want_flush = true;
+	}
+
+	if ((oldcr4 ^ gpr) & CR4_PAE) {
+		cpudata->pdpte_want_load = true;
 	}
 
 	vmx_vmwrite(VMCS_GUEST_CR4, cr4);
@@ -2592,7 +2595,14 @@ vmx_vcpu_setstate(struct nvmm_cpu *vcpu)
 
 		cpudata->gcr2 = state->crs[NVMM_X64_CR_CR2];
 
-		/* XXX We are not handling PDPTE here. */
+		if (vmx_vmread(VMCS_GUEST_CR3) !=
+		    state->crs[NVMM_X64_CR_CR3] ||
+		    ((vmx_vmread(VMCS_GUEST_CR0) ^
+		    state->crs[NVMM_X64_CR_CR0]) & CR0_PG) ||
+		    ((vmx_vmread(VMCS_GUEST_CR4) ^
+		    state->crs[NVMM_X64_CR_CR4]) & CR4_PAE)) {
+			cpudata->pdpte_want_load = true;
+		}
 		vmx_vmwrite(VMCS_GUEST_CR3, state->crs[NVMM_X64_CR_CR3]);
 
 		/* CR4_VMXE is mandatory. */
@@ -4054,6 +4064,94 @@ vmx_exit_evt(struct vmx_cpudata *cpudata)
 	cpudata->evt_pending = true;
 }
 
+/*
+ * FreeBSD: with EPT the PDPTEs of a guest in 32-bit PAE paging are in the
+ * VMCS. The CPU loads them when the guest writes CR3; when we change CR3 or
+ * turn paging on, we have to. Guest memory can fault, so the VMCS is left
+ * meanwhile: to be called before anything that depends on the host CPU.
+ */
+static void
+vmx_pdpte_load(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
+{
+	struct vmx_cpudata *cpudata = vcpu->cpudata;
+	uint64_t cr3, pdpte[4];
+	bool pae;
+	int ret;
+
+	cpudata->pdpte_want_load = false;
+
+	pae = (vmx_vmread(VMCS_GUEST_CR0) & CR0_PG) &&
+	    (vmx_vmread(VMCS_GUEST_CR4) & CR4_PAE) &&
+	    !(vmx_vmread(VMCS_GUEST_IA32_EFER) & EFER_LMA);
+	if (!pae) {
+		return;
+	}
+	cr3 = vmx_vmread(VMCS_GUEST_CR3) & __BITS(31,5);
+
+	vmx_vmcs_leave(vcpu);
+	ret = os_vmspace_read(mach->vm, cr3, pdpte, sizeof(pdpte));
+	vmx_vmcs_enter(vcpu);
+
+	if (ret != 0) {
+		memset(pdpte, 0, sizeof(pdpte));
+	}
+	vmx_vmwrite(VMCS_GUEST_PDPTE0, pdpte[0]);
+	vmx_vmwrite(VMCS_GUEST_PDPTE1, pdpte[1]);
+	vmx_vmwrite(VMCS_GUEST_PDPTE2, pdpte[2]);
+	vmx_vmwrite(VMCS_GUEST_PDPTE3, pdpte[3]);
+}
+
+/*
+ * FreeBSD: NetBSD has no task switches and returns EXIT_INVALID. The switch
+ * is emulated by libnvmm; here only what the VMCS knows about it. An event
+ * that goes through a task gate is delivered by the switch itself, so
+ * vmx_exit_evt() must not inject it again.
+ */
+#define VMX_QUAL_TASK_SEL	__BITS(15,0)
+#define VMX_QUAL_TASK_REASON	__BITS(31,30)
+
+static void
+vmx_exit_task_switch(struct nvmm_cpu *vcpu, struct nvmm_vcpu_exit *exit)
+{
+	struct vmx_cpudata *cpudata = vcpu->cpudata;
+	struct nvmm_x86_exit_task_switch *ts = &exit->u.task_switch;
+	uint64_t qual, info;
+
+	qual = vmx_vmread(VMCS_EXIT_QUALIFICATION);
+	info = vmx_vmread(VMCS_IDT_VECTORING_INFO);
+
+	ts->selector = __SHIFTOUT(qual, VMX_QUAL_TASK_SEL);
+	ts->reason = __SHIFTOUT(qual, VMX_QUAL_TASK_REASON);
+	ts->external = false;
+	ts->has_error = false;
+	ts->error = 0;
+	ts->npc = vmx_vmread(VMCS_GUEST_RIP);
+
+	if (ts->reason == NVMM_X86_TASK_SWITCH_GATE &&
+	    (info & INTR_INFO_VALID)) {
+		switch (__SHIFTOUT(info, INTR_INFO_TYPE)) {
+		case INTR_TYPE_SW_INT:
+		case INTR_TYPE_PRIV_SW_EXC:
+		case INTR_TYPE_SW_EXC:
+			break;
+		default:
+			ts->external = true;
+			if (info & INTR_INFO_ERROR) {
+				ts->has_error = true;
+				ts->error =
+				    vmx_vmread(VMCS_IDT_VECTORING_ERROR);
+			}
+			break;
+		}
+		vmx_vmwrite(VMCS_ENTRY_INTR_INFO, 0);
+		cpudata->evt_pending = false;
+	}
+	if (!ts->external)
+		ts->npc += vmx_vmread(VMCS_EXIT_INSTRUCTION_LENGTH);
+
+	exit->reason = NVMM_VCPU_EXIT_TASK_SWITCH;
+}
+
 static int
 vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
     struct nvmm_vcpu_exit *exit)
@@ -4072,6 +4170,9 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	vmx_vcpu_state_commit(vcpu);
 	comm->state_cached = 0;
+	if (__predict_false(cpudata->pdpte_want_load)) {
+		vmx_pdpte_load(mach, vcpu);
+	}
 
 	if (__predict_false(vmx_vcpu_event_commit(vcpu) != 0)) {
 		vmx_vmcs_leave(vcpu);
@@ -4176,6 +4277,9 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCS_EXITCODE_WRMSR:
 			vmx_exit_wrmsr(mach, vcpu, exit);
 			break;
+		case VMCS_EXITCODE_TASK_SWITCH:
+			vmx_exit_task_switch(vcpu, exit);
+			break;
 		case VMCS_EXITCODE_SHUTDOWN:
 			exit->reason = NVMM_VCPU_EXIT_SHUTDOWN;
 			break;
@@ -4223,6 +4327,9 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		}
 		if (exit->reason != NVMM_VCPU_EXIT_NONE) {
+			break;
+		}
+		if (__predict_false(cpudata->pdpte_want_load)) {
 			break;
 		}
 	}

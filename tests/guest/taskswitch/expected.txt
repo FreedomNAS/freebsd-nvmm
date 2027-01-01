@@ -1,0 +1,62 @@
+TASKSWITCH START
+call: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=2 m.ss=10 m.cr3=1
+call again: ax=5a5a5a5a cx=22222222 dx=33333333 bx=aaaa5555 sp=1000 bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=5a5a5a5a
+  after hits=2 tr=18 ts=1 main=b a=9 link=18 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=2 m.ss=10 m.cr3=1
+call gate: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=2 m.ss=10 m.cr3=1
+jmp: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=2
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=0 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=2 m.ss=10 m.cr3=1
+int n: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=2 m.ss=10 m.cr3=1
+cr3, fresh fs, null gs: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=68 gs=0 tr=20 ldt=0 ts=1 pd2=1 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=2 m.ss=10 m.cr3=1
+ fresh=13 mapped=c0dec0de
+ldt: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=c gs=10 tr=20 ldt=40 ts=1 pd2=0 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=2 m.ss=10 m.cr3=1
+ring 3: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=7002
+  seg es=3b cs=33 ss=3b ds=3b fs=3b gs=3b tr=20 ldt=0 ts=0 pd2=0 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=3002 a.bx=aaaa5555 a.cs=33 m.fl=2 m.ss=10 m.cr3=1
+v86: vec=d err=0 cs=800 tr=20 fl=33002 bt=0 main=b a=9 hits=0
+  low: cs=800 ds=800 ss=900 sp=100
+#GP task: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=ffc bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=1230
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=12 a.bx=aaaa5555 a.cs=8 m.fl=10002 m.ss=10 m.cr3=1
+#PF task: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=ffc bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=2
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=12 a.bx=aaaa5555 a.cs=8 m.fl=10002 m.ss=10 m.cr3=1
+ cr2=40001234
+#UD task: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=10002 m.ss=10 m.cr3=1
+busy: vec=d err=20 cs=8 tr=18 fl=10002 bt=0 main=b a=b hits=0
+not present: vec=b err=58 cs=8 tr=18 fl=10002 bt=0 main=b a=9 hits=0
+short: vec=a err=60 cs=8 tr=18 fl=10002 bt=0 main=b a=9 hits=0
+iret, not busy: vec=a err=20 cs=8 tr=18 fl=14002 bt=0 main=b a=9 hits=0
+unmapped: vec=e err=0 cs=8 tr=18 fl=10002 bt=0 main=b a=9 hits=0
+ cr2=40000000
+bad ds: vec=a err=70 cs=8 tr=20 fl=10002 bt=0 main=b a=9 hits=0
+bad ldt: vec=a err=10 cs=8 tr=20 fl=10002 bt=0 main=b a=9 hits=0
+bad ss: vec=a err=10 cs=33 tr=20 fl=10002 bt=0 main=b a=9 hits=0
+T bit: vec=1 err=ffffffff cs=8 tr=20 fl=2 bt=1 main=b a=9 hits=0
+timer task: ok=1 a=9 main=b
+stress: hits=c350 irq=1 a=9 main=b
+PAE on
+PAE cr3: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=2 m.ss=10 m.cr3=0
+ mapped=c0dec0de
+PAE back: vec=e err=0 cs=8 tr=18 fl=10002 bt=0 main=b a=9 hits=1
+PAE same cr3: ax=11111111 cx=22222222 dx=33333333 bx=44444444 sp=1000 bp=55555555 si=66666666 di=77777777 fl=4002
+  seg es=10 cs=8 ss=10 ds=10 fs=10 gs=10 tr=20 ldt=0 ts=1 pd2=0 top=5a5a5a5a
+  after hits=1 tr=18 ts=1 main=b a=9 link=18 a.fl=2 a.bx=aaaa5555 a.cs=8 m.fl=2 m.ss=10 m.cr3=0
+PAE bad: vec=d err=0 cs=8 tr=20 fl=10002 bt=0 main=b a=9 hits=0
+16-bit: ax=1235 ip=2 link=18 fl=2 sp=7000 type=1 main=b
+TASKSWITCH DONE

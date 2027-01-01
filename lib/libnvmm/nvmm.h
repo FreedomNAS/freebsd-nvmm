@@ -140,6 +140,9 @@ int nvmm_gpa_to_hva(struct nvmm_machine *, gpaddr_t, uintptr_t *,
 
 int nvmm_assist_io(struct nvmm_machine *, struct nvmm_vcpu *);
 int nvmm_assist_mem(struct nvmm_machine *, struct nvmm_vcpu *);
+#ifdef __FreeBSD__
+int nvmm_assist_task_switch(struct nvmm_machine *, struct nvmm_vcpu *);
+#endif
 
 int nvmm_ctl(int, void *, size_t);
 

@@ -85,9 +85,9 @@ qemu-system-x86_64 -accel nvmm -cpu host -smp 2 -m 1024 -nographic \
 - **Passthrough** needs a device with MSI or MSI-X: no legacy INTx. The
   guest's memory is wired. GPUs have not been tried. Up to QEMU package
   11.1.2_3 the PCIe extended capabilities are hidden from the guest.
-- **Hardware task switches** are not emulated on Intel: a guest that uses them
-  (old 32-bit software, probably Windows' BIOS boot loader) stops with
-  `Unexpected VM exit code ... [hw=0x9]`. UEFI guests are not affected so far.
+- **Hardware task switches** on Intel need 0.4.0 and QEMU package 11.1.2_5.
+  Before, a 32-bit guest that used one stopped with
+  `Unexpected VM exit code ... [hw=0x9]`.
 - At most 128 machines, 256 vCPUs and 128 GiB of memory per machine.
 
 ## Layout
@@ -98,6 +98,7 @@ qemu-system-x86_64 -accel nvmm -cpu host -smp 2 -m 1024 -nographic \
 | `lib/libnvmm` | The userland library QEMU links against, with the instruction emulator for I/O and MMIO |
 | `usr.sbin/nvmmctl` | `nvmmctl(8)`: shows the capabilities and the running machines |
 | `tests/lib/libnvmm` | NetBSD's libnvmm tests, run with Kyua |
+| `tests/guest/taskswitch` | A guest that tests hardware task switches |
 | `qemu` | The PCI passthrough device for QEMU and the script that applies it |
 | `ports/emulators/qemu` | The patches that enable NVMM in the QEMU port on FreeBSD |
 | `tools` | Development helpers: test-disk builder, guest boot and test programs |
