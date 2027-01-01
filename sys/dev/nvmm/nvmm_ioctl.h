@@ -219,4 +219,22 @@ struct nvmm_ioc_setup_msix {
 #define NVMM_IOC_SETUP_MSIX		_IOW ('N', 45, struct nvmm_ioc_setup_msix)
 #define NVMM_IOC_DISABLE_MSIX		_IOW ('N', 46, struct nvmm_ioc_assign_device)
 
+/*
+ * The legacy interrupt line (INTx), for when neither MSI nor MSI-X is on;
+ * fd -1 turns it off. The line is level-triggered: each host interrupt
+ * masks it in the device's command register and signals the eventfd once,
+ * and UNMASK_INTX opens it again after the guest's EOI. EOPNOTSUPP when
+ * the device has no line or cannot mask it (older than PCI 2.3).
+ */
+struct nvmm_ioc_setup_intx {
+	nvmm_machid_t machid;
+	uint32_t bus;
+	uint32_t slot;
+	uint32_t func;
+	int32_t fd;
+};
+
+#define NVMM_IOC_SETUP_INTX		_IOW ('N', 47, struct nvmm_ioc_setup_intx)
+#define NVMM_IOC_UNMASK_INTX		_IOW ('N', 48, struct nvmm_ioc_assign_device)
+
 #endif /* _NVMM_IOCTL_H_ */

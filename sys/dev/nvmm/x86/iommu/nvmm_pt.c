@@ -607,6 +607,39 @@ nvmm_pt_disable_msix(struct nvmm_machine *mach, int bus, int slot, int func)
 	return (error);
 }
 
+/* NVMM_IOC_SETUP_INTX, under the machine's lock. */
+int
+nvmm_pt_setup_intx(struct nvmm_machine *mach,
+    struct nvmm_ioc_setup_intx *args)
+{
+	struct eventfd *efd = NULL;
+	int error;
+
+	if (args->fd != -1) {
+		error = pt_eventfd(args->fd, &efd);
+		if (error != 0)
+			return (error);
+	}
+	sx_xlock(&nvmm_pt_sx);
+	error = ppt_setup_intx(mach, args->bus, args->slot, args->func, &efd);
+	sx_xunlock(&nvmm_pt_sx);
+	if (efd != NULL)
+		eventfd_put(efd);
+	return (error);
+}
+
+/* NVMM_IOC_UNMASK_INTX, under the machine's lock. */
+int
+nvmm_pt_unmask_intx(struct nvmm_machine *mach, int bus, int slot, int func)
+{
+	int error;
+
+	sx_xlock(&nvmm_pt_sx);
+	error = ppt_unmask_intx(mach, bus, slot, func);
+	sx_xunlock(&nvmm_pt_sx);
+	return (error);
+}
+
 #ifdef NVMM_DEBUG
 /*
  * Test-only (NVMM_IOC_DEBUG_IOMMU, phase P1): bring the IOMMU up the way

@@ -77,11 +77,16 @@ int		nvmm_pt_map_bar(struct nvmm_machine *mach, int bus, int slot,
 		    bool map);
 struct nvmm_ioc_setup_msi;
 struct nvmm_ioc_setup_msix;
+struct nvmm_ioc_setup_intx;
 int		nvmm_pt_setup_msi(struct nvmm_machine *mach,
 		    struct nvmm_ioc_setup_msi *args);
 int		nvmm_pt_setup_msix(struct nvmm_machine *mach,
 		    struct nvmm_ioc_setup_msix *args);
 int		nvmm_pt_disable_msix(struct nvmm_machine *mach, int bus,
+		    int slot, int func);
+int		nvmm_pt_setup_intx(struct nvmm_machine *mach,
+		    struct nvmm_ioc_setup_intx *args);
+int		nvmm_pt_unmask_intx(struct nvmm_machine *mach, int bus,
 		    int slot, int func);
 
 #ifdef NVMM_DEBUG

@@ -40,6 +40,9 @@ int	ppt_setup_msi(struct nvmm_machine *vm, int bus, int slot, int func,
 int	ppt_setup_msix(struct nvmm_machine *vm, int bus, int slot, int func,
 		int idx, struct eventfd **efdp, uint32_t vector_control);
 int	ppt_disable_msix(struct nvmm_machine *vm, int bus, int slot, int func);
+int	ppt_setup_intx(struct nvmm_machine *vm, int bus, int slot, int func,
+		struct eventfd **efdp);
+int	ppt_unmask_intx(struct nvmm_machine *vm, int bus, int slot, int func);
 int	ppt_assigned_devices(struct nvmm_machine *vm);
 bool	ppt_is_mmio(struct nvmm_machine *vm, vm_paddr_t gpa);
 

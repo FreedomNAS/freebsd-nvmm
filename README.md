@@ -82,9 +82,10 @@ qemu-system-x86_64 -accel nvmm -cpu host -smp 2 -m 1024 -nographic \
   above. Reports from other processors are welcome, working or not.
 - **Guests**: FreeBSD as a guest is not verified yet.
 - **Suspend to RAM (S3)** of the host is implemented, never tested.
-- **Passthrough** needs a device with MSI or MSI-X: no legacy INTx. The
-  guest's memory is wired. GPUs have not been tried. Up to QEMU package
-  11.1.2_3 the PCIe extended capabilities are hidden from the guest.
+- **Passthrough**: the guest's memory is wired. GPUs have not been tried. Up to
+  QEMU package 11.1.2_3 the PCIe extended capabilities are hidden from the guest.
+  Devices without MSI (legacy INTx) need 0.5.0 and QEMU package 11.1.2_6, and
+  must be able to mask their interrupt (PCI 2.3 or later).
 - **Hardware task switches** on Intel need 0.4.0 and QEMU package 11.1.2_5.
   Before, a 32-bit guest that used one stopped with
   `Unexpected VM exit code ... [hw=0x9]`.

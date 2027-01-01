@@ -610,6 +610,28 @@ nvmm_disable_msix(struct nvmm_machine *mach, unsigned bus, unsigned slot,
 {
 	return __device_ioctl(mach, NVMM_IOC_DISABLE_MSIX, bus, slot, func);
 }
+
+int
+nvmm_setup_intx(struct nvmm_machine *mach, unsigned bus, unsigned slot,
+    unsigned func, int fd)
+{
+	struct nvmm_ioc_setup_intx args;
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.bus = bus;
+	args.slot = slot;
+	args.func = func;
+	args.fd = fd;
+	return ioctl(nvmm_fd, NVMM_IOC_SETUP_INTX, &args) == -1 ? -1 : 0;
+}
+
+int
+nvmm_unmask_intx(struct nvmm_machine *mach, unsigned bus, unsigned slot,
+    unsigned func)
+{
+	return __device_ioctl(mach, NVMM_IOC_UNMASK_INTX, bus, slot, func);
+}
 #endif
 
 int

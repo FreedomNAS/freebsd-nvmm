@@ -1169,7 +1169,7 @@ space, MSI-X and DMA. Still open:
 - Intel VT-d on the i5 box (built, never run): done, 16.13.
 - MSI only (no MSI-X) device, and a PCIe device on q35: done, 16.12 and
   16.13.
-- Legacy INTx.
+- Legacy INTx: done, 16.15.
 - The ivhd unload bug (16.8): reproduce with bhyve's vmm.ko and report.
 - FreedomNAS VM module: choose a device, write `pptdevs` and `nvmm_load`
   to `loader.conf`.
@@ -1249,6 +1249,60 @@ guest stopped with VM exit 9 (task switch), which the VMX backend did not
 handle (section 17). SeaBIOS had booted the 32-bit Windows 7 on the card's
 disk; with the boot order fixed to the CD it does not happen. A guest with a passed-through disk
 controller needs an explicit boot order.
+
+### 16.15 Legacy INTx (2027-01-01)
+
+For a device without MSI, or a guest that does not use it. The line is
+level-triggered: it stays up until the guest has served the device, and the
+host must not see it meanwhile.
+
+- Module: `NVMM_IOC_SETUP_INTX` (`'N'` 47, an eventfd, -1 to turn it off) and
+  `NVMM_IOC_UNMASK_INTX` (48). `pptintx_filter()` looks at the interrupt bit of
+  the status register (the host's line can be shared), sets the disable bit of
+  the command register and leaves the eventfd to the ithread. Only the high
+  byte of the command register is written: QEMU writes the low one. A device
+  whose disable bit does not work (before PCI 2.3) is refused with
+  `EOPNOTSUPP`. INTx excludes MSI and MSI-X. bhyve delivers the legacy line as
+  if it were an MSI, without masking it.
+- QEMU: the guest sees the device's interrupt pin. The line is on while MSI and
+  MSI-X are off. An interrupt raises the guest's line; at the guest's EOI the
+  line goes down and the device is unmasked, so it interrupts again if it still
+  has something. This is KVM's resample, with the interrupt controllers in
+  userland: three small patches add a notifier to `i8259.c` and `ioapic.c`.
+- The notifier also fires when the guest opens a level-triggered line. QEMU's
+  I/O APIC ignores a line raised while its entry is still masked and
+  edge-triggered, as at reset: a device that interrupted under SeaBIOS left its
+  line up for good and the guest never got an interrupt.
+
+Tests on the i5-3330 (FreeBSD 15.2), Alpine virt 3.24 guest, two devices:
+`ehci0` of the chipset (8086:1e2d, no MSI at all) with a USB stick, and the
+JMB585 of 16.14 with `pci=nomsi`. SHA-256 of the first 64 MB of the disk, equal
+to the host's in every run:
+
+| Device | Machine | Interrupt controller | Result |
+|---|---|---|---|
+| EHCI | pc, SeaBIOS | I/O APIC | ok |
+| EHCI | pc, SeaBIOS, `noapic` | 8259 | ok, line shared with virtio |
+| EHCI | q35, OVMF | I/O APIC | ok |
+| EHCI | q35, SeaBIOS, guest rebooted | I/O APIC | ok before and after |
+| JMB585, INTx | pc, and q35 behind `pcie-root-port` | I/O APIC | ok, see below |
+| JMB585, MSI | q35, and pc with the guest rebooted | MSI | ok: INTx goes off when MSI comes on |
+
+EHCI: about 2300 interrupts per run, none while idle. `hw.nvmm.pt` back to 0.
+
+The JMB585 never lowers its INTx line after the first interrupt: the status bit
+stays set with every AHCI cause at 0, `GHC.IE` off and no driver in the guest,
+and in MSI mode too. With INTx it costs 15000 to 19000 empty interrupts per
+second; the disk works. Masking keeps the host alive. Use MSI with this card.
+
+Trying the same card with INTx on the host's own `ahci` (no machine running)
+the box rebooted. There is no dump, as it has no swap. The stuck line is the
+likely cause, not a proven one: `ehci0` went from `ppt` to `ehci` and back three
+times without trouble, except that the first attach after a guest had used it
+failed with `run timeout` and the next one worked.
+
+Not tested: a host line shared with a busy device, AMD-Vi, a device older than
+PCI 2.3.
 
 ## 17. Hardware task switches on Intel (2027-01-01)
 

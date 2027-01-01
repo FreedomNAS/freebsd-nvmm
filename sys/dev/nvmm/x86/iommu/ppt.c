@@ -111,6 +111,13 @@ struct pptdev {
 		void **cookie;
 		struct pptintr_arg *arg;
 	} msix;
+
+	/* nvmm: the legacy line; res is NULL when it is off. */
+	struct {
+		struct resource *res;
+		void *cookie;
+		struct pptintr_arg arg;
+	} intx;
 };
 
 SYSCTL_DECL(_hw_nvmm);
@@ -363,6 +370,72 @@ ppt_teardown_msix(struct pptdev *ppt)
 	ppt->msix.num_msgs = 0;
 }
 
+/*
+ * nvmm: INTx. The disable bit is in the high byte of the command register:
+ * only that byte is written here, as QEMU changes the low one (decoding, bus
+ * master) for the guest at any time.
+ */
+#define	PPT_CMD_HIGH		(PCIR_COMMAND + 1)
+#define	PPT_CMD_INTXDIS		(PCIM_CMD_INTxDIS >> 8)
+
+static bool
+ppt_intx_masked(device_t dev)
+{
+
+	return ((pci_read_config(dev, PPT_CMD_HIGH, 1) & PPT_CMD_INTXDIS) != 0);
+}
+
+static void
+ppt_intx_mask(device_t dev, bool mask)
+{
+	uint8_t cmd;
+
+	cmd = pci_read_config(dev, PPT_CMD_HIGH, 1);
+	if (mask)
+		cmd |= PPT_CMD_INTXDIS;
+	else
+		cmd &= ~PPT_CMD_INTXDIS;
+	pci_write_config(dev, PPT_CMD_HIGH, cmd, 1);
+}
+
+/*
+ * The line may be shared with other devices, and it stays up until the
+ * guest has served this one: mask it at the device, so that the host's
+ * interrupt ends here, and leave the eventfd to the ithread.
+ */
+static int
+pptintx_filter(void *arg)
+{
+	struct pptintr_arg *pptarg = arg;
+	device_t dev = pptarg->pptdev->dev;
+	uint16_t status;
+
+	status = pci_read_config(dev, PCIR_STATUS, 2);
+	if (status == 0xffff || (status & PCIM_STATUS_INTxSTATE) == 0 ||
+	    ppt_intx_masked(dev))
+		return (FILTER_STRAY);
+	ppt_intx_mask(dev, true);
+	return (FILTER_SCHEDULE_THREAD);
+}
+
+static void
+ppt_teardown_intx(struct pptdev *ppt)
+{
+
+	if (ppt->intx.res == NULL)
+		return;
+	if (ppt->intx.cookie != NULL)
+		bus_teardown_intr(ppt->dev, ppt->intx.res, ppt->intx.cookie);
+	ppt_intx_mask(ppt->dev, true);
+	bus_release_resource(ppt->dev, SYS_RES_IRQ, 0, ppt->intx.res);
+	ppt->intx.res = NULL;
+	ppt->intx.cookie = NULL;
+	if (ppt->intx.arg.efd != NULL) {
+		eventfd_put(ppt->intx.arg.efd);
+		ppt->intx.arg.efd = NULL;
+	}
+}
+
 int
 ppt_assigned_devices(struct nvmm_machine *vm)
 {
@@ -468,6 +541,8 @@ ppt_unassign_device(struct nvmm_machine *vm, int bus, int slot, int func)
 	if (error != 0)
 		goto out;
 
+	/* Before the reset: the filter reads the config space. */
+	ppt_teardown_intx(ppt);
 	cmd = pci_read_config(ppt->dev, PCIR_COMMAND, 2);
 	cmd &= ~(PCIM_CMD_PORTEN | PCIM_CMD_MEMEN | PCIM_CMD_BUSMASTEREN);
 	pci_write_config(ppt->dev, PCIR_COMMAND, cmd, 2);
@@ -621,8 +696,9 @@ ppt_setup_msi(struct nvmm_machine *vm, int bus, int slot, int func,
 	if (error)
 		goto out;
 
-	/* Reject attempts to enable MSI while MSI-X is active. */
-	if (ppt->msix.num_msgs != 0 && numvec != 0) {
+	/* Reject attempts to enable MSI while MSI-X or INTx is active. */
+	if ((ppt->msix.num_msgs != 0 || ppt->intx.res != NULL) &&
+	    numvec != 0) {
 		error = EBUSY;
 		goto out;
 	}
@@ -636,10 +712,7 @@ ppt_setup_msi(struct nvmm_machine *vm, int bus, int slot, int func,
 	flags = RF_ACTIVE;
 	msi_count = pci_msi_count(ppt->dev);
 	if (msi_count == 0) {
-		/*
-		 * nvmm: no legacy interrupts yet. A level-triggered line would
-		 * need masking until the guest's EOI.
-		 */
+		/* nvmm: the legacy line is ppt_setup_intx()'s. */
 		error = EOPNOTSUPP;
 		goto out;
 	} else
@@ -723,8 +796,8 @@ ppt_setup_msix(struct nvmm_machine *vm, int bus, int slot, int func,
 	if (error)
 		goto out;
 
-	/* Reject attempts to enable MSI-X while MSI is active. */
-	if (ppt->msi.num_msgs != 0) {
+	/* Reject attempts to enable MSI-X while MSI or INTx is active. */
+	if (ppt->msi.num_msgs != 0 || ppt->intx.res != NULL) {
 		error = EBUSY;
 		goto out;
 	}
@@ -854,4 +927,90 @@ ppt_disable_msix(struct nvmm_machine *vm, int bus, int slot, int func)
 	ppt_teardown_msix(ppt);
 	PPT_UNLOCK();
 	return (0);
+}
+
+/*
+ * nvmm: turn the legacy line on with an eventfd, or off with none. It opens
+ * unmasked.
+ */
+int
+ppt_setup_intx(struct nvmm_machine *vm, int bus, int slot, int func,
+	       struct eventfd **efdp)
+{
+	struct pptdev *ppt;
+	device_t dev;
+	int error, rid;
+
+	PPT_LOCK();
+	error = ppt_find(vm, bus, slot, func, &ppt);
+	if (error != 0)
+		goto out;
+	dev = ppt->dev;
+
+	if (*efdp == NULL) {
+		ppt_teardown_intx(ppt);
+		goto out;
+	}
+	if (ppt->msi.num_msgs != 0 || ppt->msix.num_msgs != 0) {
+		error = EBUSY;
+		goto out;
+	}
+	ppt_teardown_intx(ppt);
+
+	if (pci_get_intpin(dev) == 0) {
+		error = EOPNOTSUPP;
+		goto out;
+	}
+	/* PCI 2.3: the disable bit has to follow what is written to it. */
+	ppt_intx_mask(dev, false);
+	error = ppt_intx_masked(dev) ? EOPNOTSUPP : 0;
+	ppt_intx_mask(dev, true);
+	if (error == 0 && !ppt_intx_masked(dev))
+		error = EOPNOTSUPP;
+	if (error != 0)
+		goto out;
+
+	rid = 0;
+	ppt->intx.res = bus_alloc_resource_any(dev, SYS_RES_IRQ, &rid,
+	    RF_ACTIVE | RF_SHAREABLE);
+	if (ppt->intx.res == NULL) {
+		error = ENXIO;
+		goto out;
+	}
+	ppt->intx.arg.pptdev = ppt;
+	ppt->intx.arg.efd = *efdp;
+	*efdp = NULL;
+
+	/* The PCI bus clears the disable bit once the handler is in place. */
+	error = bus_setup_intr(dev, ppt->intx.res, INTR_TYPE_MISC | INTR_MPSAFE,
+	    pptintx_filter, pptintr, &ppt->intx.arg, &ppt->intx.cookie);
+	if (error != 0) {
+		ppt->intx.cookie = NULL;
+		ppt_teardown_intx(ppt);
+	}
+out:
+	PPT_UNLOCK();
+	return (error);
+}
+
+/*
+ * nvmm: the guest's EOI. If the device still wants service the line goes up
+ * again at once, and so does the eventfd.
+ */
+int
+ppt_unmask_intx(struct nvmm_machine *vm, int bus, int slot, int func)
+{
+	struct pptdev *ppt;
+	int error;
+
+	PPT_LOCK();
+	error = ppt_find(vm, bus, slot, func, &ppt);
+	if (error == 0) {
+		if (ppt->intx.res == NULL)
+			error = ENXIO;
+		else
+			ppt_intx_mask(ppt->dev, false);
+	}
+	PPT_UNLOCK();
+	return (error);
 }

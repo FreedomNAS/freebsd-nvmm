@@ -129,6 +129,8 @@ int nvmm_setup_msi(struct nvmm_machine *, unsigned, unsigned, unsigned,
 int nvmm_setup_msix(struct nvmm_machine *, unsigned, unsigned, unsigned,
     unsigned, int, bool);
 int nvmm_disable_msix(struct nvmm_machine *, unsigned, unsigned, unsigned);
+int nvmm_setup_intx(struct nvmm_machine *, unsigned, unsigned, unsigned, int);
+int nvmm_unmask_intx(struct nvmm_machine *, unsigned, unsigned, unsigned);
 #endif
 int nvmm_hva_map(struct nvmm_machine *, uintptr_t, size_t);
 int nvmm_hva_unmap(struct nvmm_machine *, uintptr_t, size_t);

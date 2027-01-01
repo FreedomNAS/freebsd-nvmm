@@ -12,8 +12,10 @@
  * Like bhyve's usr.sbin/bhyve/pci_passthru.c, in QEMU. MSI and MSI-X are
  * QEMU's: the guest programs emulated capabilities and table, nvmm sets
  * the host vectors up, and each host interrupt signals an eventfd that
- * becomes the guest's MSI here. No legacy INTx. (FreeBSD NVMM port,
- * PORTING.md section 16.)
+ * becomes the guest's MSI here. With both off the device's legacy line
+ * (INTx) is used: nvmm masks it at each interrupt, and the guest's EOI,
+ * which the interrupt controllers report, opens it again. (FreeBSD NVMM
+ * port, PORTING.md section 16.)
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
@@ -32,6 +34,7 @@
 #include "qemu/event_notifier.h"
 #include "qemu/main-loop.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/intc/i8259.h"
 #include "system/nvmm.h"
 
 #include <sys/ioctl.h>
@@ -87,6 +90,12 @@ struct NvmmPciState {
     NvmmPciVector *msix;
     int msix_table_bar, msix_pba_bar;
     uint32_t msix_table_off, msix_pba_off;
+
+    bool intx_on;           /* nvmm has the host's line set up */
+    bool intx_pending;      /* guest's line up, host's masked */
+    bool intx_seen;         /* x-debug: first interrupt reported */
+    EventNotifier intx_ev;
+    Notifier intx_resample;
 };
 
 static struct pcisel
@@ -307,6 +316,96 @@ nvmm_pci_vector_free(NvmmPciVector *v)
     v->ready = false;
 }
 
+/* The device pulled its line: it is masked now, raise the guest's. */
+static void
+nvmm_pci_intx_event(void *opaque)
+{
+    NvmmPciState *s = opaque;
+
+    if (!event_notifier_test_and_clear(&s->intx_ev) || !s->intx_on) {
+        return;
+    }
+    if (s->debug && !s->intx_seen) {
+        s->intx_seen = true;
+        info_report("%s: first INTx interrupt", TYPE_NVMM_PCI);
+    }
+    s->intx_pending = true;
+    pci_irq_assert(PCI_DEVICE(s));
+}
+
+/*
+ * The guest ended a level-triggered interrupt or opened a line: lower ours
+ * and let the device raise it again if it still has something. It may have
+ * been another device's, which costs an extra round and nothing else.
+ */
+static void
+nvmm_pci_intx_resample(Notifier *n, void *data)
+{
+    NvmmPciState *s = container_of(n, NvmmPciState, intx_resample);
+
+    if (!s->intx_pending) {
+        return;
+    }
+    s->intx_pending = false;
+    pci_irq_deassert(PCI_DEVICE(s));
+    if (nvmm_unmask_intx(nvmm_pt_machine(), s->bus, s->slot,
+                         s->func) == -1) {
+        warn_report_once("%s: unmask INTx: %s", TYPE_NVMM_PCI,
+                         strerror(errno));
+    }
+}
+
+static int
+nvmm_pci_intx_start(NvmmPciState *s)
+{
+    if (s->intx_on || PCI_DEVICE(s)->config[PCI_INTERRUPT_PIN] == 0) {
+        return 0;
+    }
+    if (nvmm_setup_intx(nvmm_pt_machine(), s->bus, s->slot, s->func,
+                        event_notifier_get_fd(&s->intx_ev)) == -1) {
+        return -errno;
+    }
+    s->intx_on = true;
+    if (s->debug) {
+        info_report("%s: INTx on", TYPE_NVMM_PCI);
+    }
+    return 0;
+}
+
+static void
+nvmm_pci_intx_stop(NvmmPciState *s)
+{
+    if (!s->intx_on) {
+        return;
+    }
+    nvmm_setup_intx(nvmm_pt_machine(), s->bus, s->slot, s->func, -1);
+    s->intx_on = false;
+    event_notifier_test_and_clear(&s->intx_ev);
+    if (s->intx_pending) {
+        s->intx_pending = false;
+        pci_irq_deassert(PCI_DEVICE(s));
+    }
+    if (s->debug) {
+        info_report("%s: INTx off", TYPE_NVMM_PCI);
+    }
+}
+
+/* After a config write: the line is on when MSI and MSI-X are not. */
+static void
+nvmm_pci_update_intx(NvmmPciState *s)
+{
+    PCIDevice *pdev = PCI_DEVICE(s);
+    int ret;
+
+    if (msi_enabled(pdev) || msix_enabled(pdev)) {
+        return;
+    }
+    ret = nvmm_pci_intx_start(s);
+    if (ret < 0) {
+        warn_report_once("%s: INTx: %s", TYPE_NVMM_PCI, strerror(-ret));
+    }
+}
+
 /*
  * MSI: the guest enables it, or changes how many vectors it uses; nvmm
  * takes them all at once. The address and data stay in QEMU's copy.
@@ -337,6 +436,7 @@ nvmm_pci_update_msi(NvmmPciState *s)
         }
         fds[i] = event_notifier_get_fd(&s->msi[i].ev);
     }
+    nvmm_pci_intx_stop(s);
     if (nvmm_setup_msi(nvmm_pt_machine(), s->bus, s->slot, s->func, want,
                        fds) == -1) {
         warn_report("%s: MSI with %u vectors: %s", TYPE_NVMM_PCI, want,
@@ -403,6 +503,7 @@ nvmm_pci_update_msix(NvmmPciState *s)
         info_report("%s: MSI-X %s", TYPE_NVMM_PCI, want ? "enabled" : "disabled");
     }
     if (want) {
+        nvmm_pci_intx_stop(s);
         s->msix_on = true;
         if (msix_set_vector_notifiers(pdev, nvmm_pci_msix_use,
                                       nvmm_pci_msix_release, NULL) < 0) {
@@ -430,6 +531,7 @@ nvmm_pci_stop_interrupts(NvmmPciState *s)
         nvmm_setup_msi(nvmm_pt_machine(), s->bus, s->slot, s->func, 0, NULL);
         s->msi_on = 0;
     }
+    nvmm_pci_intx_stop(s);
 }
 
 static uint32_t
@@ -503,6 +605,7 @@ nvmm_pci_config_write(PCIDevice *pdev, uint32_t addr, uint32_t val, int len)
                                       PCI_CAP_MSIX_SIZEOF)) {
         nvmm_pci_update_msix(s);
     }
+    nvmm_pci_update_intx(s);
 }
 
 static unsigned
@@ -797,6 +900,37 @@ nvmm_pci_setup_interrupts(NvmmPciState *s, const uint8_t *host)
     }
 }
 
+/* The guest's pin is the device's, when nvmm can take its line. */
+static void
+nvmm_pci_setup_intx(NvmmPciState *s, uint8_t pin)
+{
+    PCIDevice *pdev = PCI_DEVICE(s);
+    int ret;
+
+    pdev->config[PCI_INTERRUPT_PIN] = 0;
+    pdev->config[PCI_INTERRUPT_LINE] = 0;
+    if (pin == 0 || pin > PCI_NUM_PINS) {
+        return;
+    }
+    ret = event_notifier_init(&s->intx_ev, 0);
+    if (ret == 0) {
+        pdev->config[PCI_INTERRUPT_PIN] = pin;
+        ret = nvmm_pci_intx_start(s);
+        if (ret < 0) {
+            pdev->config[PCI_INTERRUPT_PIN] = 0;
+            event_notifier_cleanup(&s->intx_ev);
+        }
+    }
+    if (ret < 0) {
+        warn_report("%s: no INTx: %s", TYPE_NVMM_PCI, strerror(-ret));
+        return;
+    }
+    qemu_set_fd_handler(event_notifier_get_fd(&s->intx_ev),
+                        nvmm_pci_intx_event, NULL, s);
+    s->intx_resample.notify = nvmm_pci_intx_resample;
+    pic_add_resample_notifier(&s->intx_resample);
+}
+
 static void
 nvmm_pci_realize(PCIDevice *pdev, Error **errp)
 {
@@ -852,12 +986,11 @@ nvmm_pci_realize(PCIDevice *pdev, Error **errp)
     memset(s->emulated, 0, sizeof(s->emulated));
     memset(s->emulated, 1, PCI_CONFIG_HEADER_SIZE);
     pci_set_long(pdev->config + PCI_ROM_ADDRESS, 0);
-    /* MSI or MSI-X only: no legacy interrupt line. */
-    pdev->config[PCI_INTERRUPT_PIN] = 0;
     nvmm_pci_hide_caps(s);
     nvmm_pci_ext_caps(s);
     nvmm_pci_register_bars(s);
     nvmm_pci_setup_interrupts(s, host);
+    nvmm_pci_setup_intx(s, host[PCI_INTERRUPT_PIN]);
     return;
 
 fail:
@@ -873,6 +1006,13 @@ nvmm_pci_exit(PCIDevice *pdev)
 
     if (s->assigned) {
         nvmm_pci_stop_interrupts(s);
+    }
+    if (s->intx_resample.notify) {
+        notifier_remove(&s->intx_resample);
+        s->intx_resample.notify = NULL;
+        qemu_set_fd_handler(event_notifier_get_fd(&s->intx_ev), NULL, NULL,
+                            NULL);
+        event_notifier_cleanup(&s->intx_ev);
     }
     if (s->msix_cap) {
         msix_unuse_all_vectors(pdev);
@@ -915,6 +1055,7 @@ nvmm_pci_reset(DeviceState *dev)
 
     if (s->assigned) {
         nvmm_pci_stop_interrupts(s);
+        nvmm_pci_intx_start(s);
     }
 }
 

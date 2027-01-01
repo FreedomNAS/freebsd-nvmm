@@ -1320,7 +1320,7 @@ nvmm_pt_interrupts(struct nvmm_owner *owner, unsigned long cmd, void *data)
 	struct nvmm_machine *mach;
 	int error;
 
-	/* All three requests start with machid, bus, slot, func. */
+	/* All these requests start with machid, bus, slot, func. */
 	if (dev->bus > 255 || dev->slot > 31 || dev->func > 7)
 		return EINVAL;
 	error = nvmm_machine_get(owner, dev->machid, &mach, false);
@@ -1330,6 +1330,11 @@ nvmm_pt_interrupts(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		error = nvmm_pt_setup_msi(mach, data);
 	else if (cmd == NVMM_IOC_SETUP_MSIX)
 		error = nvmm_pt_setup_msix(mach, data);
+	else if (cmd == NVMM_IOC_SETUP_INTX)
+		error = nvmm_pt_setup_intx(mach, data);
+	else if (cmd == NVMM_IOC_UNMASK_INTX)
+		error = nvmm_pt_unmask_intx(mach, dev->bus, dev->slot,
+		    dev->func);
 	else
 		error = nvmm_pt_disable_msix(mach, dev->bus, dev->slot,
 		    dev->func);
@@ -1407,6 +1412,8 @@ nvmm_ioctl_internal(struct nvmm_owner *owner, unsigned long cmd, void *data)
 	case NVMM_IOC_SETUP_MSI:
 	case NVMM_IOC_SETUP_MSIX:
 	case NVMM_IOC_DISABLE_MSIX:
+	case NVMM_IOC_SETUP_INTX:
+	case NVMM_IOC_UNMASK_INTX:
 		return nvmm_pt_interrupts(owner, cmd, data);
 #endif
 #ifdef NVMM_DEBUG
