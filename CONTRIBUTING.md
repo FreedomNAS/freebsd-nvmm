@@ -9,6 +9,7 @@ open an [issue](https://github.com/FreedomNAS/freebsd-nvmm/issues).
   a guest and say how it went, also when everything works.
 - **Other guests**, FreeBSD first.
 - **Suspend to RAM** of the host with the module loaded.
+- **Task switch emulation** in the Intel backend (exit reason 9).
 - **Legacy INTx** for passthrough devices without MSI.
 - **Passthrough of more devices**: network cards, disk controllers, GPUs.
 - **bhyve's AMD-Vi unload order.** Reading the code, `vmm.ko` detaches `ivhd`

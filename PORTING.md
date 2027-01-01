@@ -1217,3 +1217,36 @@ Taking a card that a FreedomNAS bridge uses breaks that bridge on
 FreeBSD: `ifconfig_<bridge>="inet … addm a addm b"` stops at the missing
 port and the address is never set. The card has to leave the bridge first
 (the VM module's passthrough tab has to do it).
+
+### 16.14 PCIe extended capabilities (2027-01-01)
+
+`nvmm_pci_ext_caps()` in `qemu/nvmm-pt.c`: behind an express port the guest
+now reads and writes the device's extended capabilities. Their headers are
+QEMU's, so the chain can skip the hidden ones: SR-IOV, ARI and Resizable
+BAR. On pc and on the root bus the config space stays 256 bytes.
+
+Test box: Acer Aspire M3985, i5-3330 (Ivy Bridge), FreeBSD 15.2 with the
+`freedomnas-nvmm` 0.3.0 package built for 15.1. Card: JMicron JMB585
+(197b:0585, MSI, no MSI-X), `pptdevs="3/0/0"`, with a SATA disk on it.
+Alpine virt 3.24 guest, UEFI.
+
+| Test | q35, `pcie-root-port` | pc |
+|---|---|---|
+| config space | 4096 bytes | 256 bytes |
+| extended capabilities | AER, serial number, power budgeting, LTR, secondary PCIe, L1 PM substates, at the host's offsets | none, as expected |
+| first 64 MB of the disk, SHA-256 | `aa207839...6839`, as on the host | same |
+| MSI interrupts in the guest | 210 | 206 |
+
+QEMU exits 0, `hw.nvmm.pt` back to 0, no AER or ATA errors in the guest, no
+DMAR faults. None of the three hidden capabilities is on this card: hiding
+them is not tested.
+
+The same module on 15.2 without the card: Alpine to login in 10 s with
+SeaBIOS and in 11.5 s with OVMF, packaged and new QEMU.
+
+Found on the way: the first run used SeaBIOS without a boot order, and the
+guest stopped with VM exit 9 (task switch), which the VMX backend does not
+handle. Most likely SeaBIOS booted the Windows loader on the card's disk;
+with the boot order fixed to the CD it does not happen. bhyve emulates task
+switches, NVMM does not: to do. A guest with a passed-through disk
+controller needs an explicit boot order.

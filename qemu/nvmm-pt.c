@@ -75,7 +75,7 @@ struct NvmmPciState {
     int fd;                 /* /dev/pci */
     bool assigned;
     /* 1: the guest sees QEMU's copy of this config byte, not the device */
-    uint8_t emulated[PCI_CONFIG_SPACE_SIZE];
+    uint8_t emulated[PCIE_CONFIG_SPACE_SIZE];
     NvmmPciBar bars[PCI_ROM_SLOT];
 
     uint8_t msi_cap;        /* config offsets, 0 when absent */
@@ -440,7 +440,7 @@ nvmm_pci_config_read(PCIDevice *pdev, uint32_t addr, int len)
     int i, emul = 0;
 
     for (i = 0; i < len; i++) {
-        emul += addr + i >= PCI_CONFIG_SPACE_SIZE || s->emulated[addr + i];
+        emul += addr + i >= PCIE_CONFIG_SPACE_SIZE || s->emulated[addr + i];
     }
     if (emul == len) {
         return pci_default_read_config(pdev, addr, len);
@@ -464,7 +464,7 @@ nvmm_pci_config_write(PCIDevice *pdev, uint32_t addr, uint32_t val, int len)
     int i, emul = 0;
 
     for (i = 0; i < len; i++) {
-        emul += addr + i >= PCI_CONFIG_SPACE_SIZE || s->emulated[addr + i];
+        emul += addr + i >= PCIE_CONFIG_SPACE_SIZE || s->emulated[addr + i];
     }
     if (emul == len) {
         pci_default_write_config(pdev, addr, val, len);
@@ -549,6 +549,96 @@ nvmm_pci_hide_caps(NvmmPciState *s)
             prev = pos + PCI_CAP_LIST_NEXT;
         }
         pos = next;
+    }
+}
+
+static bool
+nvmm_pci_ext_hidden(uint16_t id)
+{
+    /*
+     * SR-IOV: virtual functions the guest cannot own. ARI: function
+     * numbers past the one function the guest has. Resizable BAR: a size
+     * change under QEMU's mapping.
+     */
+    return id == PCI_EXT_CAP_ID_SRIOV || id == PCI_EXT_CAP_ID_ARI ||
+        id == PCI_EXT_CAP_ID_REBAR;
+}
+
+/*
+ * The extended capabilities of a PCIe device: read and written on the
+ * device, their headers QEMU's so the chain skips the hidden ones. The
+ * chain must start at 0x100; when its first capability is hidden, a null
+ * header there points to the first one kept.
+ */
+static void
+nvmm_pci_ext_caps(NvmmPciState *s)
+{
+    uint8_t *config = PCI_DEVICE(s)->config;
+    uint16_t all[(PCIE_CONFIG_SPACE_SIZE - PCI_CONFIG_SPACE_SIZE) / 4];
+    uint16_t kept[ARRAY_SIZE(all)];
+    unsigned nall = 0, nkept = 0, i, j;
+    uint16_t pos = PCI_CONFIG_SPACE_SIZE;
+    int off;
+
+    memset(s->emulated + PCI_CONFIG_SPACE_SIZE, 1,
+           PCIE_CONFIG_SPACE_SIZE - PCI_CONFIG_SPACE_SIZE);
+    memset(config + PCI_CONFIG_SPACE_SIZE, 0,
+           PCIE_CONFIG_SPACE_SIZE - PCI_CONFIG_SPACE_SIZE);
+    if (!pci_is_express(PCI_DEVICE(s))) {
+        return;
+    }
+    for (off = PCI_CONFIG_SPACE_SIZE; off < PCIE_CONFIG_SPACE_SIZE; off += 4) {
+        pci_set_long(config + off, nvmm_pci_host_read(s, off, 4));
+    }
+    while (pos >= PCI_CONFIG_SPACE_SIZE && pos < PCIE_CONFIG_SPACE_SIZE &&
+           nall < ARRAY_SIZE(all)) {
+        uint32_t header = pci_get_long(config + pos);
+
+        if (header == 0 || header == 0xffffffff) {
+            break;
+        }
+        for (i = 0; i < nall && all[i] != pos; i++) {
+        }
+        if (i < nall) {
+            break;
+        }
+        all[nall++] = pos;
+        if (!nvmm_pci_ext_hidden(PCI_EXT_CAP_ID(header))) {
+            kept[nkept++] = pos;
+        }
+        pos = PCI_EXT_CAP_NEXT(header) & ~3;
+    }
+
+    for (i = 0; i < nall; i++) {
+        uint16_t end = PCIE_CONFIG_SPACE_SIZE;
+        bool hidden = true;
+
+        for (j = 0; j < nall; j++) {
+            if (all[j] > all[i] && all[j] < end) {
+                end = all[j];
+            }
+        }
+        for (j = 0; j < nkept; j++) {
+            hidden &= kept[j] != all[i];
+        }
+        if (hidden) {
+            memset(config + all[i], 0, end - all[i]);
+        } else {
+            memset(s->emulated + all[i] + 4, 0, end - all[i] - 4);
+        }
+    }
+    for (i = 0; i < nkept; i++) {
+        uint32_t header = pci_get_long(config + kept[i]) & 0xfffff;
+        uint16_t next = i + 1 < nkept ? kept[i + 1] : 0;
+
+        pci_set_long(config + kept[i], header | (uint32_t)next << 20);
+    }
+    if (nkept && kept[0] != PCI_CONFIG_SPACE_SIZE) {
+        pci_set_long(config + PCI_CONFIG_SPACE_SIZE, (uint32_t)kept[0] << 20);
+    }
+    if (s->debug) {
+        info_report("%s: %u extended capabilities, %u kept", TYPE_NVMM_PCI,
+                    nall, nkept);
     }
 }
 
@@ -752,8 +842,7 @@ nvmm_pci_realize(PCIDevice *pdev, Error **errp)
      * PCI Express only behind a port of an express bus (q35's
      * pcie-root-port), and only for a PCIe device; on the root bus or on
      * pc it is a conventional device that keeps its PCIe capability, as
-     * the guest saw it on pc. The extended config space reads 0: no
-     * extended capabilities.
+     * the guest saw it on pc.
      */
     if (!pci_find_capability_host(host, PCI_CAP_ID_EXP) ||
         !pci_bus_is_express(pci_get_bus(pdev)) ||
@@ -766,6 +855,7 @@ nvmm_pci_realize(PCIDevice *pdev, Error **errp)
     /* MSI or MSI-X only: no legacy interrupt line. */
     pdev->config[PCI_INTERRUPT_PIN] = 0;
     nvmm_pci_hide_caps(s);
+    nvmm_pci_ext_caps(s);
     nvmm_pci_register_bars(s);
     nvmm_pci_setup_interrupts(s, host);
     return;

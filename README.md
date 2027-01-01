@@ -25,7 +25,7 @@ round: only one hypervisor can own the CPU's virtualization extensions.
 
 ## Install from packages
 
-Signed packages for FreeBSD 15.1 (amd64) are in FreedomNAS's repository. They
+Signed packages for FreeBSD 15.1 and 15.2 (amd64) are in FreedomNAS's repository. They
 work on a plain FreeBSD system: FreedomNAS itself is not needed.
 
 ```sh
@@ -72,8 +72,9 @@ qemu-system-x86_64 -accel nvmm -cpu host -smp 2 -m 1024 -nographic \
 
 ## Known limits
 
-- **FreeBSD 15.1 only.** The module uses kernel interfaces that change between
-  releases, and must be built for the running one. Nothing else is tested.
+- **FreeBSD 15.1 and 15.2 only.** The package is built for 15.1 and also works on
+  15.2. Other releases are not tested: the module uses kernel interfaces that
+  change between major versions.
 - **amd64 only**, and on Intel only processors with EPT, VPID and unrestricted
   guest.
 - **Not together with bhyve.** `nvmm.ko` and `vmm.ko` exclude each other.
@@ -81,9 +82,12 @@ qemu-system-x86_64 -accel nvmm -cpu host -smp 2 -m 1024 -nographic \
   above. Reports from other processors are welcome, working or not.
 - **Guests**: FreeBSD as a guest is not verified yet.
 - **Suspend to RAM (S3)** of the host is implemented, never tested.
-- **Passthrough** needs a device with MSI or MSI-X: no legacy INTx. The PCIe
-  extended config space reads as zero. The guest's memory is wired. GPUs have
-  not been tried.
+- **Passthrough** needs a device with MSI or MSI-X: no legacy INTx. The
+  guest's memory is wired. GPUs have not been tried. Up to QEMU package
+  11.1.2_3 the PCIe extended capabilities are hidden from the guest.
+- **Hardware task switches** are not emulated on Intel: a guest that uses them
+  (old 32-bit software, probably Windows' BIOS boot loader) stops with
+  `Unexpected VM exit code ... [hw=0x9]`. UEFI guests are not affected so far.
 - At most 128 machines, 256 vCPUs and 128 GiB of memory per machine.
 
 ## Layout
