@@ -5,7 +5,7 @@ open an [issue](https://github.com/FreedomNAS/freebsd-nvmm/issues).
 
 ## What would help most
 
-- **Other processors.** Only two have been tested. Run `nvmmctl identify`, boot
+- **Other processors.** Only three have been tested. Run `nvmmctl identify`, boot
   a guest and say how it went, also when everything works.
 - **Other guests**, FreeBSD first.
 - **Suspend to RAM** of the host with the module loaded.
